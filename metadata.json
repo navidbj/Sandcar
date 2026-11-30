@@ -1,0 +1,6 @@
+{
+  "name": "کویرنورد | KavirNavard 4x4",
+  "description": "بازی ماشینی سه‌بعدی بقا و ماجراجویی ۴×۴ در کویرهای ایران (دشت لوت، کلوت‌های شهداد، مرنجاب و ریگ جن) طراحی‌شده برای حالت افقی و موبایل.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

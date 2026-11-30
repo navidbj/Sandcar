@@ -1,0 +1,146 @@
+@import "tailwindcss";
+
+:root {
+  --kn-primary: #973305;
+  --kn-primary-container: #b84a1e;
+  --kn-primary-light: #ffb59b;
+  --kn-secondary: #755a2a;
+  --kn-secondary-light: #e5c187;
+  --kn-tertiary: #005f5c;
+  --kn-tertiary-container: #1f7975;
+  --kn-tertiary-light: #83d4cf;
+  --kn-error: #ba1a1a;
+  --kn-error-light: #ffb4ab;
+
+  --kn-sand-bg: #fff8f5;
+  --kn-sand-surface: #faebe1;
+  --kn-sand-high: #efe0d6;
+  --kn-sand-ink: #211a14;
+  --kn-sand-muted: #57423b;
+  --kn-sand-border: #dfc0b6;
+
+  --kn-basalt-bg: #19120c;
+  --kn-basalt-low: #211a14;
+  --kn-basalt-mid: #261e18;
+  --kn-basalt-high: #302822;
+  --kn-basalt-ink: #efe0d6;
+  --kn-basalt-muted: #dfc0b6;
+  --kn-basalt-border: #57423b;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    height: 100dvh;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: var(--kn-basalt-bg);
+    color: var(--kn-basalt-ink);
+    font-family: 'Vazirmatn', system-ui, -apple-system, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior: none;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+}
+
+.font-mono-num {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+  font-variant-numeric: tabular-nums;
+  direction: ltr;
+  unicode-bidi: isolate;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.hud-text-shadow {
+  text-shadow: 0 1px 3px rgba(19, 13, 8, 0.9), 0 0 8px rgba(19, 13, 8, 0.55);
+}
+
+.hud-panel {
+  background-color: rgba(25, 18, 12, 0.86);
+  border: 1px solid rgba(223, 192, 182, 0.22);
+  color: #efe0d6;
+}
+
+.hud-panel-solid {
+  background-color: #261e18;
+  border: 1px solid #57423b;
+  color: #efe0d6;
+}
+
+.sand-card {
+  background-color: #fff8f5;
+  border: 1px solid #dfc0b6;
+  color: #211a14;
+}
+
+.touch-control {
+  touch-action: none;
+  -webkit-touch-callout: none;
+  user-select: none;
+  transition: transform 90ms ease-out, background-color 90ms ease-out, border-color 90ms ease-out;
+}
+
+.touch-control:active,
+.touch-control[data-active='true'] {
+  transform: scale(0.95);
+}
+
+/* Custom sleek range slider for suspension tuning */
+input[type='range'].kn-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 6px;
+  border-radius: 9999px;
+  background: #3c332d;
+  outline: none;
+}
+
+input[type='range'].kn-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #b84a1e;
+  border: 2px solid #fff8f5;
+  cursor: pointer;
+}
+
+input[type='range'].kn-slider::-moz-range-thumb {
+  width: 18px;
+  height: 18px;
+  border-radius: 9999px;
+  background: #b84a1e;
+  border: 2px solid #fff8f5;
+  cursor: pointer;
+}
+
+.safe-pad {
+  padding-top: max(8px, env(safe-area-inset-top));
+  padding-bottom: max(8px, env(safe-area-inset-bottom));
+  padding-left: max(10px, env(safe-area-inset-left));
+  padding-right: max(10px, env(safe-area-inset-right));
+}
+
+/* Thin scrollbar inside modals */
+.kn-scroll::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+.kn-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+.kn-scroll::-webkit-scrollbar-thumb {
+  background: rgba(223, 192, 182, 0.28);
+  border-radius: 9999px;
+}
