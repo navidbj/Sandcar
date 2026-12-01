@@ -187,6 +187,7 @@ export default function App() {
     (regionId: RegionId) => {
       setProgress((prev) => {
         const next = { ...prev, selectedRegion: regionId };
+        progressRef.current = next;
         saveProgress(next);
         return next;
       });
@@ -201,6 +202,7 @@ export default function App() {
   const handleSelectPaint = useCallback((paintFinish: PaintFinishId) => {
     setProgress((prev) => {
       const next = { ...prev, paintFinish };
+      progressRef.current = next;
       saveProgress(next);
       return next;
     });
@@ -210,6 +212,7 @@ export default function App() {
   const handleUpdateSuspension = useCallback((suspension: SuspensionConfig) => {
     setProgress((prev) => {
       const next = { ...prev, suspension };
+      progressRef.current = next;
       saveProgress(next);
       return next;
     });
@@ -218,6 +221,7 @@ export default function App() {
   const handleSelectDifficulty = useCallback((difficulty: DifficultyMode) => {
     setProgress((prev) => {
       const next = { ...prev, difficulty };
+      progressRef.current = next;
       saveProgress(next);
       return next;
     });
@@ -313,6 +317,10 @@ export default function App() {
       const curPhase = phaseRef.current;
 
       if (curPhase === 'title' && (code === 'Enter' || code === 'Space')) {
+        // Avoid hijacking Enter/Space when a route or suspension dialog sheet is open
+        if (document.querySelector('[role="dialog"]')) {
+          return;
+        }
         // Avoid double-triggering if user focused a specific secondary button
         if (!(document.activeElement instanceof HTMLButtonElement && document.activeElement.dataset.start !== 'true')) {
           e.preventDefault();
@@ -322,6 +330,7 @@ export default function App() {
       }
 
       if (code === 'Escape' || code === 'KeyP') {
+        if (curPhase === 'title') return;
         e.preventDefault();
         if (fullMapOpenRef.current) {
           setFullMapOpen(false);
@@ -337,12 +346,22 @@ export default function App() {
       }
 
       if (curPhase === 'playing') {
+        if (!e.repeat && code === 'KeyM') {
+          e.preventDefault();
+          setFullMapOpen((v) => {
+            const next = !v;
+            if (next) clearAllInputs();
+            return next;
+          });
+          return;
+        }
+
+        // Ignore driving and shortcut keys while Full Map modal is open
+        if (fullMapOpenRef.current) {
+          return;
+        }
+
         if (!e.repeat) {
-          if (code === 'KeyM') {
-            e.preventDefault();
-            setFullMapOpen((v) => !v);
-            return;
-          }
           if (code === 'KeyC') {
             e.preventDefault();
             handleCycleCamera();
@@ -639,7 +658,10 @@ export default function App() {
           onCycleCamera={handleCycleCamera}
           onCycleTimeOfDay={handleCycleTimeOfDay}
           onToggleMute={handleToggleMute}
-          onOpenFullMap={() => setFullMapOpen(true)}
+          onOpenFullMap={() => {
+            clearAllInputs();
+            setFullMapOpen(true);
+          }}
           onPause={() => {
             clearAllInputs();
             setPhase('paused');
@@ -657,7 +679,11 @@ export default function App() {
           collectedPoiIds={collectedPoisUi}
           revealZones={revealZonesUi}
           customWaypoint={customWaypoint}
-          onSetWaypoint={(wp) => setCustomWaypoint(wp)}
+          onSetWaypoint={(wp) => {
+            customWaypointRef.current = wp;
+            setCustomWaypoint(wp);
+            setHud(buildHudSnapshot(simRef.current, progressRef.current.selectedRegion, wp));
+          }}
           onClose={() => setFullMapOpen(false)}
         />
       )}

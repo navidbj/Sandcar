@@ -181,17 +181,17 @@ export const Minimap: React.FC<MinimapProps> = ({
       ctx.stroke();
     }
 
-    // 4. Center vehicle triangle pointing North/Up
+    // 4. Center explorer vehicle arrow (Explorer Red-Orange #D9534F with white border)
     ctx.save();
     ctx.translate(half, half);
-    ctx.fillStyle = '#FFF8F5';
-    ctx.strokeStyle = '#973305';
+    ctx.fillStyle = '#D9534F';
+    ctx.strokeStyle = '#FFFFFF';
     ctx.lineWidth = 1.6;
     ctx.beginPath();
-    ctx.moveTo(0, -6.5);
-    ctx.lineTo(5, 5.5);
-    ctx.lineTo(0, 3);
-    ctx.lineTo(-5, 5.5);
+    ctx.moveTo(0, -7);
+    ctx.lineTo(5.5, 5.5);
+    ctx.lineTo(0, 2.5);
+    ctx.lineTo(-5.5, 5.5);
     ctx.closePath();
     ctx.fill();
     ctx.stroke();
@@ -208,13 +208,72 @@ export const Minimap: React.FC<MinimapProps> = ({
       tabIndex={-1}
       aria-label="باز کردن نقشه کامل کویر"
       title="باز کردن نقشه کامل (M)"
-      className="pointer-events-auto relative rounded-full overflow-hidden border-2 border-[#57423B] bg-[#261E18] shadow-md hover:border-[#E5C187] transition-colors cursor-pointer shrink-0"
-      style={{ width: MAP_PX, height: MAP_PX }}
+      className="pointer-events-auto relative w-[108px] h-[108px] lg:w-[128px] lg:h-[128px] rounded-full cursor-pointer shrink-0 p-0 bg-transparent border-0 drop-shadow-lg group"
     >
-      <canvas ref={canvasRef} width={MAP_PX} height={MAP_PX} className="block w-full h-full" />
-      <span className="absolute bottom-1 left-1/2 -translate-x-1/2 bg-[#19120C]/90 text-[#EFE0D6] text-[9px] font-semibold px-1.5 py-0.5 rounded border border-[#57423B]">
-        نقشه
-      </span>
+      {/* Live circular topographic map canvas inset inside bronze bezel */}
+      <div className="absolute inset-[10%] rounded-full overflow-hidden bg-[#19120C]">
+        <canvas ref={canvasRef} width={MAP_PX} height={MAP_PX} className="block w-full h-full" />
+      </div>
+
+      {/* Astrolabe Bronze Compass Frame SVG Overlay (from HUD Assets spec) */}
+      <svg
+        viewBox="0 0 220 220"
+        className="absolute inset-0 w-full h-full pointer-events-none"
+        aria-hidden="true"
+      >
+        <defs>
+          <radialGradient id="knBronzeBezel" cx="50%" cy="50%" r="50%">
+            <stop offset="76%" stopColor="#8C6D3F" />
+            <stop offset="92%" stopColor="#5C4422" />
+            <stop offset="100%" stopColor="#3B2A12" />
+          </radialGradient>
+        </defs>
+        {/* Sculpted outer bronze bezel ring (hollow center via evenodd) */}
+        <path
+          fillRule="evenodd"
+          d="M110,5 A105,105 0 1,0 110,215 A105,105 0 1,0 110,5 Z M110,21 A89,89 0 1,1 110,199 A89,89 0 1,1 110,21 Z"
+          fill="url(#knBronzeBezel)"
+          stroke="#2A1D0B"
+          strokeWidth="3.5"
+        />
+        {/* Inner engraved dashed gold compass degree ring */}
+        <circle
+          cx="110"
+          cy="110"
+          r="94"
+          fill="none"
+          stroke="#C5A059"
+          strokeWidth="2"
+          strokeDasharray="3 6"
+          strokeOpacity="0.9"
+        />
+        {/* Subtle cardinal rivets at N/E/S/W */}
+        <circle cx="110" cy="13" r="3" fill="#C5A059" stroke="#2A1D0B" strokeWidth="1" />
+        <circle cx="207" cy="110" r="2.6" fill="#C5A059" stroke="#2A1D0B" strokeWidth="1" />
+        <circle cx="13" cy="110" r="2.6" fill="#C5A059" stroke="#2A1D0B" strokeWidth="1" />
+        {/* Bottom dark bronze engraved badge plate */}
+        <rect
+          x="74"
+          y="186"
+          width="72"
+          height="24"
+          rx="11"
+          fill="#2A1D0B"
+          stroke="#C5A059"
+          strokeWidth="2"
+        />
+        <text
+          x="110"
+          y="202"
+          fill="#F5E6CC"
+          fontSize="13"
+          fontWeight="800"
+          textAnchor="middle"
+          fontFamily="Vazirmatn, sans-serif"
+        >
+          نقشه
+        </text>
+      </svg>
     </button>
   );
 };

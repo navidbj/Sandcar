@@ -168,13 +168,13 @@ export const FullMapModal: React.FC<FullMapModalProps> = ({
       ctx.fill();
     }
 
-    // Vehicle marker
+    // Vehicle marker (Explorer Red-Orange #D9534F matching minimap)
     const vp = worldToCanvas(carX, carZ);
     ctx.save();
     ctx.translate(vp.cx, vp.cy);
     ctx.rotate(-heading);
-    ctx.fillStyle = '#FFF8F5';
-    ctx.strokeStyle = '#973305';
+    ctx.fillStyle = '#D9534F';
+    ctx.strokeStyle = '#FFFFFF';
     ctx.lineWidth = 2;
     ctx.beginPath();
     ctx.moveTo(0, -8);
@@ -234,13 +234,14 @@ export const FullMapModal: React.FC<FullMapModalProps> = ({
         </div>
 
         <div className="flex-1 min-h-0 flex flex-col sm:flex-row gap-3 p-3 overflow-auto kn-scroll">
-          <div className="flex-1 flex items-center justify-center bg-[#130D08] rounded-xl border border-[#57423B] p-1.5">
+          <div className="flex-1 min-w-0 flex items-center justify-center bg-[#130D08] rounded-xl border border-[#57423B] p-1.5">
             <canvas
               ref={canvasRef}
               width={W}
               height={H}
               onClick={handleCanvasClick}
-              className="w-full h-auto max-h-[65dvh] object-contain rounded-lg cursor-crosshair"
+              className="block max-w-full max-h-[62dvh] w-auto h-auto rounded-lg cursor-crosshair"
+              style={{ aspectRatio: `${W} / ${H}` }}
             />
           </div>
 

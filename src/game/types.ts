@@ -153,6 +153,7 @@ export interface VehicleSimState {
   lastImpactStrength: number; // transient pulse for audio/particles
   lastPickupKind: 'fuel' | 'oasis' | 'viewpoint' | 'landmark' | null;
   toast: SimToastEvent | null;
+  toastTimer: number;
 }
 
 export interface HudSnapshot {

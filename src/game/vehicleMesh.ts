@@ -8,13 +8,16 @@ export interface VehicleRig {
   bodyGroup: THREE.Group;
   wheelSteerPivots: THREE.Group[];
   wheelSpinMeshes: THREE.Group[];
+  coilSprings: THREE.Group[];
+  driveshaft: THREE.Mesh;
+  antennaPivot: THREE.Group;
   contactShadow: THREE.Mesh;
   paintMaterial: THREE.MeshPhysicalMaterial;
   brakeLightMaterial: THREE.MeshStandardMaterial;
   headlightMaterial: THREE.MeshStandardMaterial;
   headlightSpots: THREE.SpotLight[];
   setPaintFinish: (finish: PaintFinishId) => void;
-  syncFromState: (state: VehicleSimState, braking: boolean, nightFactor: number) => void;
+  syncFromState: (state: VehicleSimState, braking: boolean, nightFactor: number, dt: number) => void;
   dispose: () => void;
 }
 
@@ -34,38 +37,43 @@ function createContactShadowTexture(): THREE.CanvasTexture {
   return tex;
 }
 
-function buildWheelGroup(
+/** Build chunky off-road wheel with 12 raised 3D tread lugs, alloy rim, and locking hub */
+function buildOffroadWheelGroup(
   tireMat: THREE.MeshStandardMaterial,
   rimMat: THREE.MeshStandardMaterial,
   hubMat: THREE.MeshStandardMaterial,
   castShadow: boolean,
+  scale = 1.0,
 ): THREE.Group {
   const wheelGroup = new THREE.Group();
+  const r = WHEEL_RADIUS * scale;
+  const w = 0.34 * scale;
 
-  // Chunky off-road tire (cylinder rotated so axle is along X)
-  const tireGeo = new THREE.CylinderGeometry(WHEEL_RADIUS, WHEEL_RADIUS, 0.34, 18);
+  // Main rubber carcass (axle along X)
+  const tireGeo = new THREE.CylinderGeometry(r, r, w, 20);
   tireGeo.rotateZ(Math.PI / 2);
   const tire = new THREE.Mesh(tireGeo, tireMat);
   tire.castShadow = castShadow;
   wheelGroup.add(tire);
 
-  // Sidewall tread rings for mechanical read
-  const treadGeo = new THREE.TorusGeometry(WHEEL_RADIUS - 0.04, 0.045, 8, 18);
-  treadGeo.rotateY(Math.PI / 2);
-  const treadL = new THREE.Mesh(treadGeo, tireMat);
-  treadL.position.x = -0.14;
-  const treadR = new THREE.Mesh(treadGeo, tireMat);
-  treadR.position.x = 0.14;
-  wheelGroup.add(treadL, treadR);
+  // 12 raised chunky off-road tread blocks around tire circumference
+  const treadGeo = new THREE.BoxGeometry(0.28 * scale, 0.045 * scale, 0.085 * scale);
+  for (let i = 0; i < 12; i++) {
+    const angle = ((Math.PI * 2) / 12) * i;
+    const tread = new THREE.Mesh(treadGeo, tireMat);
+    tread.position.set(0, Math.sin(angle) * r, Math.cos(angle) * r);
+    tread.rotation.x = -angle;
+    wheelGroup.add(tread);
+  }
 
   // Metallic alloy rim disc
-  const rimGeo = new THREE.CylinderGeometry(WHEEL_RADIUS * 0.56, WHEEL_RADIUS * 0.56, 0.36, 12);
+  const rimGeo = new THREE.CylinderGeometry(r * 0.56, r * 0.56, w + 0.025, 12);
   rimGeo.rotateZ(Math.PI / 2);
   const rim = new THREE.Mesh(rimGeo, rimMat);
   wheelGroup.add(rim);
 
-  // Center locking hubcap (adds crisp spin visibility)
-  const hubGeo = new THREE.BoxGeometry(0.38, 0.11, 0.34);
+  // Locking hub & spoke bar for crisp spin readability
+  const hubGeo = new THREE.BoxGeometry(w + 0.04, 0.1 * scale, 0.32 * scale);
   const hub = new THREE.Mesh(hubGeo, hubMat);
   wheelGroup.add(hub);
 
@@ -84,13 +92,19 @@ export function createLandCruiserRig(
 
   const paintDef = getPaintFinish(initialPaint);
 
-  // Calibrated PBR materials with strong roughness/metalness contrast
+  // Calibrated PBR material palette with strong roughness/metalness contrast
   const paintMaterial = new THREE.MeshPhysicalMaterial({
     color: paintDef.hex,
-    roughness: 0.34,
+    roughness: 0.36,
     metalness: 0.18,
     clearcoat: 0.72,
     clearcoatRoughness: 0.24,
+  });
+
+  const roofWhiteMat = new THREE.MeshStandardMaterial({
+    color: 0xebe6d8,
+    roughness: 0.48,
+    metalness: 0.08,
   });
 
   const trimMat = new THREE.MeshStandardMaterial({
@@ -100,15 +114,21 @@ export function createLandCruiserRig(
   });
 
   const steelMat = new THREE.MeshStandardMaterial({
-    color: 0x2f2b28,
-    roughness: 0.42,
-    metalness: 0.72,
+    color: 0x252325,
+    roughness: 0.46,
+    metalness: 0.78,
   });
 
   const chromeMat = new THREE.MeshStandardMaterial({
-    color: 0xc9c3ba,
-    roughness: 0.22,
-    metalness: 0.88,
+    color: 0xcfcfd2,
+    roughness: 0.2,
+    metalness: 0.92,
+  });
+
+  const springRedMat = new THREE.MeshStandardMaterial({
+    color: 0xcc2211,
+    roughness: 0.38,
+    metalness: 0.52,
   });
 
   const glassMat = new THREE.MeshStandardMaterial({
@@ -118,27 +138,33 @@ export function createLandCruiserRig(
   });
 
   const tealGearMat = new THREE.MeshStandardMaterial({
-    color: 0x1f7975,
-    roughness: 0.45,
-    metalness: 0.15,
+    color: 0x167a75,
+    roughness: 0.46,
+    metalness: 0.16,
+  });
+
+  const crateWoodMat = new THREE.MeshStandardMaterial({
+    color: 0xb58856,
+    roughness: 0.78,
+    metalness: 0.04,
   });
 
   const ochreBoardMat = new THREE.MeshStandardMaterial({
-    color: 0xd9963b,
-    roughness: 0.65,
-    metalness: 0.08,
+    color: 0xd9a61a,
+    roughness: 0.58,
+    metalness: 0.1,
   });
 
   const tireMat = new THREE.MeshStandardMaterial({
-    color: 0x1c1a19,
-    roughness: 0.9,
+    color: 0x161517,
+    roughness: 0.88,
     metalness: 0.04,
   });
 
   const headlightMaterial = new THREE.MeshStandardMaterial({
     color: 0xfff5dc,
     emissive: 0xffe4a8,
-    emissiveIntensity: 0.6,
+    emissiveIntensity: 0.7,
     roughness: 0.15,
     metalness: 0.1,
   });
@@ -146,8 +172,8 @@ export function createLandCruiserRig(
   const brakeLightMaterial = new THREE.MeshStandardMaterial({
     color: 0x991b1b,
     emissive: 0xff2820,
-    emissiveIntensity: 0.25,
-    roughness: 0.25,
+    emissiveIntensity: 0.28,
+    roughness: 0.24,
     metalness: 0.1,
   });
 
@@ -161,21 +187,72 @@ export function createLandCruiserRig(
     ry = 0,
     rz = 0,
     cast = enableShadows,
+    parent: THREE.Object3D = bodyGroup,
   ): THREE.Mesh => {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
     m.rotation.set(rx, ry, rz);
     m.castShadow = cast;
     m.receiveShadow = true;
-    bodyGroup.add(m);
+    parent.add(m);
     return m;
   };
 
-  // 1. Heavy steel ladder chassis & front skid plate
-  addMesh(new THREE.BoxGeometry(1.56, 0.22, 4.18), steelMat, 0, 0.16, 0.02);
-  addMesh(new THREE.BoxGeometry(1.24, 0.1, 0.72), chromeMat, 0, 0.12, -1.96, 0.38, 0, 0);
+  // =========================================================================
+  // 1. HIDDEN UNDERCARRIAGE & DRIVETRAIN (visible on jumps & low cameras!)
+  // =========================================================================
+  const undercarriage = new THREE.Group();
+  bodyGroup.add(undercarriage);
 
-  // 2. Sculpted Land Cruiser lower body hull (beveled ExtrudeGeometry side profile)
+  // Twin ladder chassis frame rails + front armored skid plate
+  addMesh(new THREE.BoxGeometry(0.14, 0.16, 4.05), steelMat, -0.48, 0.14, 0.0, 0, 0, 0, false, undercarriage);
+  addMesh(new THREE.BoxGeometry(0.14, 0.16, 4.05), steelMat, 0.48, 0.14, 0.0, 0, 0, 0, false, undercarriage);
+  addMesh(new THREE.BoxGeometry(1.26, 0.09, 0.72), chromeMat, 0, 0.12, -1.96, 0.36, 0, 0, false, undercarriage);
+
+  // Front & rear solid axles + differential housings
+  for (const az of [-1.42, 1.38]) {
+    addMesh(
+      new THREE.CylinderGeometry(0.055, 0.055, 1.78, 10),
+      steelMat,
+      0,
+      -0.08,
+      az,
+      0,
+      0,
+      Math.PI / 2,
+      false,
+      undercarriage,
+    );
+    addMesh(new THREE.BoxGeometry(0.26, 0.22, 0.26), steelMat, az < 0 ? 0.1 : 0, -0.08, az, 0, 0, 0, false, undercarriage);
+  }
+
+  // Spinning chrome driveshaft connecting front & rear differentials
+  const driveshaftGeo = new THREE.CylinderGeometry(0.042, 0.042, 2.75, 8);
+  driveshaftGeo.rotateX(Math.PI / 2);
+  // Add a small U-joint flange crossbar so rotation is visibly readable
+  const driveshaft = addMesh(driveshaftGeo, chromeMat, 0, -0.03, -0.02, 0, 0, 0, false, undercarriage);
+  const flange = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.04, 0.14), steelMat);
+  flange.position.set(0, 0, 0.6);
+  driveshaft.add(flange);
+
+  // Chrome exhaust muffler & angled tailpipe
+  addMesh(new THREE.BoxGeometry(0.24, 0.15, 0.62), chromeMat, -0.34, 0.02, 0.72, 0, 0, 0, false, undercarriage);
+  addMesh(
+    new THREE.CylinderGeometry(0.036, 0.036, 1.25, 8),
+    chromeMat,
+    -0.42,
+    0.04,
+    1.62,
+    Math.PI / 2 - 0.08,
+    0,
+    0,
+    false,
+    undercarriage,
+  );
+
+  // =========================================================================
+  // 2. SCULPTED LAND CRUISER BODY, CONTRAST WHITE ROOF & WINDOWS
+  // =========================================================================
   const hullShape = new THREE.Shape();
   hullShape.moveTo(-2.12, 0.24);
   hullShape.lineTo(2.14, 0.24);
@@ -193,7 +270,6 @@ export function createLandCruiserRig(
     bevelSize: 0.05,
     bevelSegments: 2,
   });
-  // Center along X and orient so +X of shape becomes -Z (front nose of car)
   hullGeo.translate(0, 0, -0.86);
   hullGeo.rotateY(Math.PI / 2);
   const hullMesh = new THREE.Mesh(hullGeo, paintMaterial);
@@ -201,73 +277,109 @@ export function createLandCruiserRig(
   hullMesh.receiveShadow = true;
   bodyGroup.add(hullMesh);
 
-  // 3. Engine hood power bulge & front grille
+  // Iconic contrast off-white desert roof panel (reflects desert sun!)
+  addMesh(new THREE.BoxGeometry(1.76, 0.09, 2.28), roofWhiteMat, 0, 1.62, 0.68);
+
+  // Engine hood power bulge & front grille
   addMesh(new THREE.BoxGeometry(1.18, 0.1, 1.18), paintMaterial, 0, 0.92, -1.45);
   addMesh(new THREE.BoxGeometry(1.58, 0.34, 0.08), trimMat, 0, 0.64, -2.18);
-  // Horizontal grille slats
   addMesh(new THREE.BoxGeometry(1.1, 0.05, 0.1), chromeMat, 0, 0.7, -2.19);
   addMesh(new THREE.BoxGeometry(1.1, 0.05, 0.1), chromeMat, 0, 0.58, -2.19);
 
-  // 4. Tinted cabin windows (front windshield, rear glass, side windows + B/C pillars)
+  // Tinted cabin windows + crisp A/B/C pillars
   addMesh(new THREE.BoxGeometry(1.58, 0.54, 0.1), glassMat, 0, 1.24, -0.68, -0.52, 0, 0, false);
   addMesh(new THREE.BoxGeometry(1.54, 0.48, 0.1), glassMat, 0, 1.24, 1.96, 0.3, 0, 0, false);
-  // Proud side glass strip + pillar dividers for authentic Land Cruiser silhouette
   addMesh(new THREE.BoxGeometry(1.88, 0.44, 2.02), glassMat, 0, 1.26, 0.66, 0, 0, 0, false);
   addMesh(new THREE.BoxGeometry(1.91, 0.46, 0.11), paintMaterial, 0, 1.26, 0.25, 0, 0, 0, false);
   addMesh(new THREE.BoxGeometry(1.91, 0.46, 0.12), paintMaterial, 0, 1.26, 1.15, 0, 0, 0, false);
-  // Expedition LED lightbar above windshield
-  addMesh(new THREE.BoxGeometry(1.22, 0.09, 0.12), steelMat, 0, 1.69, -0.34, 0, 0, 0, false);
-  addMesh(new THREE.BoxGeometry(1.12, 0.05, 0.06), headlightMaterial, 0, 1.69, -0.4, 0, 0, 0, false);
 
-  // 5. Matte wheel arch fender flares (4 corners)
-  const flareGeo = new THREE.BoxGeometry(0.18, 0.24, 1.06);
+  // Chrome door handles & two-piece side mirrors
+  for (const side of [-1, 1]) {
+    addMesh(new THREE.BoxGeometry(0.05, 0.05, 0.18), chromeMat, side * 0.93, 0.84, -0.15, 0, 0, 0, false);
+    addMesh(new THREE.BoxGeometry(0.05, 0.05, 0.18), chromeMat, side * 0.93, 0.84, 0.75, 0, 0, 0, false);
+    addMesh(new THREE.BoxGeometry(0.18, 0.04, 0.04), trimMat, side * 0.96, 1.04, -0.78, 0, 0, 0, false);
+    addMesh(new THREE.BoxGeometry(0.09, 0.17, 0.12), trimMat, side * 1.07, 1.08, -0.78, 0, 0, 0, false);
+  }
+
+  // Wheel arch fender flares & rock sliders
+  const flareGeo = new THREE.BoxGeometry(0.22, 0.22, 1.08);
   addMesh(flareGeo, trimMat, -0.94, 0.52, -1.42);
   addMesh(flareGeo, trimMat, 0.94, 0.52, -1.42);
   addMesh(flareGeo, trimMat, -0.94, 0.52, 1.38);
   addMesh(flareGeo, trimMat, 0.94, 0.52, 1.38);
-
-  // Side rock sliders (step bars)
   addMesh(new THREE.BoxGeometry(0.16, 0.08, 1.75), steelMat, -0.96, 0.2, -0.02);
   addMesh(new THREE.BoxGeometry(0.16, 0.08, 1.75), steelMat, 0.96, 0.2, -0.02);
 
-  // 6. Heavy-duty front off-road bullbar & winch drum
+  // =========================================================================
+  // 3. BUMPERS, BULLBAR, WINCH & LIGHTING
+  // =========================================================================
   addMesh(new THREE.BoxGeometry(1.94, 0.22, 0.24), steelMat, 0, 0.36, -2.26);
-  addMesh(new THREE.BoxGeometry(0.96, 0.34, 0.08), steelMat, 0, 0.66, -2.32);
-  addMesh(new THREE.CylinderGeometry(0.1, 0.1, 0.46, 10), chromeMat, 0, 0.44, -2.34, 0, 0, Math.PI / 2);
-  // Rear bumper
-  addMesh(new THREE.BoxGeometry(1.9, 0.2, 0.22), steelMat, 0, 0.34, 2.2);
+  addMesh(new THREE.BoxGeometry(1.06, 0.34, 0.08), steelMat, 0, 0.66, -2.32);
+  addMesh(new THREE.CylinderGeometry(0.09, 0.09, 0.42, 10), chromeMat, 0, 0.46, -2.34, 0, 0, Math.PI / 2);
+  addMesh(new THREE.BoxGeometry(1.92, 0.2, 0.22), steelMat, 0, 0.34, 2.2);
 
-  // 7. Expedition roof rack + Oasis-Teal Jerrycans + Ochre Recovery Sand Boards
-  addMesh(new THREE.BoxGeometry(1.52, 0.07, 1.98), steelMat, 0, 1.68, 0.68);
-  addMesh(new THREE.BoxGeometry(1.54, 0.06, 0.06), steelMat, 0, 1.76, -0.26);
-  addMesh(new THREE.BoxGeometry(1.54, 0.06, 0.06), steelMat, 0, 1.76, 1.62);
-  // Twin oasis-teal fuel jerrycans on roof
-  addMesh(new THREE.BoxGeometry(0.32, 0.26, 0.44), tealGearMat, -0.44, 1.84, 1.15);
-  addMesh(new THREE.BoxGeometry(0.32, 0.26, 0.44), tealGearMat, -0.06, 1.84, 1.15);
-  // Sand recovery boards strapped on right side of roof
-  addMesh(new THREE.BoxGeometry(0.42, 0.07, 1.15), ochreBoardMat, 0.45, 1.76, 0.72);
+  // Round headlights + rectangular taillights
+  for (const side of [-1, 1]) {
+    addMesh(
+      new THREE.CylinderGeometry(0.12, 0.12, 0.08, 14),
+      headlightMaterial,
+      side * 0.62,
+      0.68,
+      -2.18,
+      Math.PI / 2,
+      0,
+      0,
+      false,
+    );
+    addMesh(new THREE.BoxGeometry(0.28, 0.24, 0.08), brakeLightMaterial, side * 0.72, 0.7, 2.15, 0, 0, 0, false);
+  }
 
-  // 8. Snorkel intake (right A-pillar) & side mirrors
-  addMesh(new THREE.CylinderGeometry(0.055, 0.06, 0.92, 8), trimMat, 0.94, 1.18, -0.82, -0.22, 0, 0);
-  addMesh(new THREE.BoxGeometry(0.14, 0.12, 0.14), trimMat, 0.94, 1.62, -0.74);
-  addMesh(new THREE.BoxGeometry(0.22, 0.14, 0.1), trimMat, -1.04, 1.06, -0.82);
-  addMesh(new THREE.BoxGeometry(0.22, 0.14, 0.1), trimMat, 1.04, 1.06, -0.82);
+  // =========================================================================
+  // 4. EXPEDITION ROOF RACK, 4 ROOF SPOTLIGHTS, CRATE, JERRYCANS & SAND TRACKS
+  // =========================================================================
+  addMesh(new THREE.BoxGeometry(1.52, 0.06, 1.98), steelMat, 0, 1.71, 0.68);
+  addMesh(new THREE.BoxGeometry(1.54, 0.05, 0.06), steelMat, 0, 1.78, -0.26);
+  addMesh(new THREE.BoxGeometry(1.54, 0.05, 0.06), steelMat, 0, 1.78, 1.62);
 
-  // 9. Rear-mounted spare tire
-  const spareGeo = new THREE.CylinderGeometry(0.42, 0.42, 0.26, 16);
-  spareGeo.rotateX(Math.PI / 2);
-  addMesh(spareGeo, tireMat, 0.26, 0.88, 2.24);
-  const spareRimGeo = new THREE.CylinderGeometry(0.22, 0.22, 0.28, 12);
-  spareRimGeo.rotateX(Math.PI / 2);
-  addMesh(spareRimGeo, chromeMat, 0.26, 0.88, 2.24);
+  // 4 Round chrome-housed expedition roof spotlights
+  for (const lx of [-0.45, -0.15, 0.15, 0.45]) {
+    addMesh(new THREE.CylinderGeometry(0.085, 0.075, 0.1, 12), steelMat, lx, 1.84, -0.3, Math.PI / 2, 0, 0, false);
+    addMesh(new THREE.CylinderGeometry(0.065, 0.065, 0.04, 12), headlightMaterial, lx, 1.84, -0.35, Math.PI / 2, 0, 0, false);
+  }
 
-  // 10. Headlights & Brake lights
-  addMesh(new THREE.BoxGeometry(0.32, 0.18, 0.08), headlightMaterial, -0.62, 0.68, -2.18, 0, 0, 0, false);
-  addMesh(new THREE.BoxGeometry(0.32, 0.18, 0.08), headlightMaterial, 0.62, 0.68, -2.18, 0, 0, 0, false);
-  addMesh(new THREE.BoxGeometry(0.28, 0.24, 0.08), brakeLightMaterial, -0.72, 0.7, 2.15, 0, 0, 0, false);
-  addMesh(new THREE.BoxGeometry(0.28, 0.24, 0.08), brakeLightMaterial, 0.72, 0.7, 2.15, 0, 0, 0, false);
+  // Twin oasis-teal jerrycans (with caps) + wooden expedition crate + twin yellow sand tracks
+  for (const jx of [-0.44, -0.08]) {
+    addMesh(new THREE.BoxGeometry(0.3, 0.26, 0.44), tealGearMat, jx, 1.87, 0.36);
+    addMesh(new THREE.CylinderGeometry(0.04, 0.04, 0.06, 8), chromeMat, jx + 0.06, 2.02, 0.22, 0, 0, 0, false);
+  }
+  addMesh(new THREE.BoxGeometry(0.54, 0.25, 0.62), crateWoodMat, 0.4, 1.86, 0.42);
+  addMesh(new THREE.BoxGeometry(0.28, 0.05, 1.06), ochreBoardMat, -0.42, 1.77, 1.08);
+  addMesh(new THREE.BoxGeometry(0.28, 0.05, 1.06), ochreBoardMat, 0.42, 1.77, 1.08);
 
-  // 11. Nighttime twin spotlights attached to vehicle nose
+  // Snorkel intake (right A-pillar)
+  addMesh(new THREE.CylinderGeometry(0.05, 0.055, 0.92, 8), trimMat, 0.94, 1.18, -0.82, -0.22, 0, 0);
+  addMesh(new THREE.BoxGeometry(0.14, 0.13, 0.16), trimMat, 0.94, 1.64, -0.74);
+
+  // Flexible Whip Radio Antenna (rear-left corner, spring-damped jiggle physics!)
+  const antennaPivot = new THREE.Group();
+  antennaPivot.position.set(-0.82, 0.92, 2.06);
+  const antennaRod = new THREE.Mesh(new THREE.CylinderGeometry(0.008, 0.018, 1.48, 6), chromeMat);
+  antennaRod.position.y = 0.74;
+  const antennaTip = new THREE.Mesh(new THREE.SphereGeometry(0.032, 8, 8), springRedMat);
+  antennaTip.position.y = 1.48;
+  antennaPivot.add(antennaRod, antennaTip);
+  bodyGroup.add(antennaPivot);
+
+  // Rear-mounted full-size treaded spare tire + steel mount
+  addMesh(new THREE.BoxGeometry(0.22, 0.24, 0.18), steelMat, 0.24, 0.88, 2.15);
+  const spareWheel = buildOffroadWheelGroup(tireMat, chromeMat, steelMat, enableShadows, 0.88);
+  spareWheel.rotation.y = Math.PI / 2;
+  spareWheel.position.set(0.24, 0.88, 2.3);
+  bodyGroup.add(spareWheel);
+
+  // =========================================================================
+  // 5. NIGHTTIME TWIN SPOTLIGHTS
+  // =========================================================================
   const headlightSpots: THREE.SpotLight[] = [];
   for (const sx of [-0.62, 0.62]) {
     const spot = new THREE.SpotLight(0xffe9bc, 0, 58, Math.PI / 5, 0.55, 1.4);
@@ -280,21 +392,45 @@ export function createLandCruiserRig(
     headlightSpots.push(spot);
   }
 
-  // 12. 4 Independent articulated wheel assemblies (steer pivot -> spin group)
+  // =========================================================================
+  // 6. 4 INDEPENDENT WHEELS + TELESCOPING SHOCKS & RED COIL SPRINGS
+  // =========================================================================
   const wheelSteerPivots: THREE.Group[] = [];
   const wheelSpinMeshes: THREE.Group[] = [];
+  const coilSprings: THREE.Group[] = [];
+  const coilTorusGeo = new THREE.TorusGeometry(0.072, 0.016, 6, 12);
+  coilTorusGeo.rotateX(Math.PI / 2);
+
   for (let i = 0; i < 4; i++) {
     const off = WHEEL_OFFSETS[i];
+
+    // Visible shock absorber + 5-ring red coil spring anchored at top mount
+    const springUnit = new THREE.Group();
+    springUnit.position.set(off.lx * 0.68, 0.32, off.lz);
+    const shockRod = new THREE.Mesh(new THREE.CylinderGeometry(0.032, 0.032, 0.44, 8), chromeMat);
+    shockRod.position.y = -0.22;
+    springUnit.add(shockRod);
+    for (let c = 0; c < 5; c++) {
+      const coil = new THREE.Mesh(coilTorusGeo, springRedMat);
+      coil.position.y = -0.07 - c * 0.068;
+      springUnit.add(coil);
+    }
+    bodyGroup.add(springUnit);
+    coilSprings.push(springUnit);
+
+    // Independent wheel steer pivot & spinning off-road treaded wheel
     const steerPivot = new THREE.Group();
     steerPivot.position.set(off.lx, -0.18, off.lz);
-    const spinGroup = buildWheelGroup(tireMat, chromeMat, steelMat, enableShadows);
+    const spinGroup = buildOffroadWheelGroup(tireMat, chromeMat, steelMat, enableShadows, 1.0);
     steerPivot.add(spinGroup);
     root.add(steerPivot);
     wheelSteerPivots.push(steerPivot);
     wheelSpinMeshes.push(spinGroup);
   }
 
-  // 13. Soft radial contact shadow disc directly beneath the vehicle
+  // =========================================================================
+  // 7. SOFT RADIAL CONTACT SHADOW DISC
+  // =========================================================================
   const shadowTex = createContactShadowTexture();
   const shadowGeo = new THREE.PlaneGeometry(3.2, 5.2);
   shadowGeo.rotateX(-Math.PI / 2);
@@ -307,11 +443,21 @@ export function createLandCruiserRig(
   const contactShadow = new THREE.Mesh(shadowGeo, shadowMat);
   contactShadow.renderOrder = 2;
 
+  // Dynamic whip-antenna spring physics state
+  let antPitch = 0;
+  let antPitchVel = 0;
+  let antRoll = 0;
+  let antRollVel = 0;
+  let prevFwdSpeed = 0;
+
   return {
     root,
     bodyGroup,
     wheelSteerPivots,
     wheelSpinMeshes,
+    coilSprings,
+    driveshaft,
+    antennaPivot,
     contactShadow,
     paintMaterial,
     brakeLightMaterial,
@@ -321,11 +467,11 @@ export function createLandCruiserRig(
       const def = getPaintFinish(finish);
       paintMaterial.color.setHex(def.hex);
     },
-    syncFromState(state: VehicleSimState, braking: boolean, nightFactor: number) {
+    syncFromState(state: VehicleSimState, braking: boolean, nightFactor: number, dt: number) {
       root.position.set(state.x, state.y, state.z);
       root.rotation.set(state.pitch, state.heading, state.roll);
 
-      // Update each independent wheel's suspension compression, steering angle, and spin
+      // Update each independent wheel + compress/extend its visible red coil spring!
       for (let i = 0; i < 4; i++) {
         const w = state.wheels[i];
         const off = WHEEL_OFFSETS[i];
@@ -333,14 +479,39 @@ export function createLandCruiserRig(
         wheelSteerPivots[i].position.set(off.lx, travelY, off.lz);
         wheelSteerPivots[i].rotation.y = w.steerAngle;
         wheelSpinMeshes[i].rotation.x = -w.spinAngle;
+
+        // Compress red coil spring visually as suspension travels upward
+        const springScale = Math.max(0.55, Math.min(1.32, 1.28 - w.compression * 0.62));
+        coilSprings[i].scale.set(1, springScale, 1);
       }
+
+      // Spin undercarriage chrome driveshaft proportionally to forward velocity
+      driveshaft.rotation.z += state.forwardSpeed * dt * 5.2;
+
+      // Second-order spring-damper physics jiggle for rear whip radio antenna!
+      const safeDt = Math.min(0.05, Math.max(0.004, dt));
+      const accel = (state.forwardSpeed - prevFwdSpeed) / safeDt;
+      prevFwdSpeed = state.forwardSpeed;
+      const targetAntPitch = Math.max(
+        -0.55,
+        Math.min(0.55, accel * 0.028 + state.forwardSpeed * 0.014 - state.vy * 0.035),
+      );
+      const targetAntRoll = Math.max(
+        -0.55,
+        Math.min(0.55, state.lateralSpeed * 0.075 - state.steerVisual * state.forwardSpeed * 0.015),
+      );
+      antPitchVel += ((targetAntPitch - antPitch) * 62 - antPitchVel * 5.2) * safeDt;
+      antRollVel += ((targetAntRoll - antRoll) * 62 - antRollVel * 5.2) * safeDt;
+      antPitch += antPitchVel * safeDt;
+      antRoll += antRollVel * safeDt;
+      antennaPivot.rotation.set(antPitch, 0, antRoll);
 
       // Brake lights glow bright red when braking
       brakeLightMaterial.emissiveIntensity = braking ? 2.6 : 0.3;
 
-      // Headlights automatically brighten at dusk/night
+      // Headlights & 4 roof spotlights automatically brighten at dusk/night
       const beamPower = nightFactor > 0.15 ? nightFactor * 42 : 0;
-      headlightMaterial.emissiveIntensity = 0.55 + nightFactor * 2.4;
+      headlightMaterial.emissiveIntensity = 0.65 + nightFactor * 2.4;
       for (const spot of headlightSpots) {
         spot.intensity = beamPower;
       }

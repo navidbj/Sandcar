@@ -105,6 +105,7 @@ export function createInitialVehicleState(regionId: RegionId): VehicleSimState {
     lastImpactStrength: 0,
     lastPickupKind: null,
     toast: null,
+    toastTimer: 0,
   };
 }
 
@@ -148,6 +149,7 @@ export function emitToast(
   tone: SimToastEvent['tone'],
 ): void {
   state.toast = { id: ++toastCounter, textFa, tone };
+  state.toastTimer = 3.5;
 }
 
 /** Recovery nudge ("تخته ماسه") to break free from deep sand or upright the rig */
@@ -183,8 +185,14 @@ export function stepVehicleSimulation(
   state.lastImpactStrength = 0;
   state.lastPickupKind = null;
 
-  // Decay trauma and hitstop in real dt
+  // Decay trauma, toast timer, and hitstop in real dt
   state.trauma = Math.max(0, state.trauma - dt * 1.65);
+  if (state.toastTimer > 0) {
+    state.toastTimer = Math.max(0, state.toastTimer - dt);
+    if (state.toastTimer === 0) {
+      state.toast = null;
+    }
+  }
   if (state.recoveryCooldown > 0) {
     state.recoveryCooldown = Math.max(0, state.recoveryCooldown - dt);
   }

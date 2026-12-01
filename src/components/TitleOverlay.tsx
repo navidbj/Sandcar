@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   getRegion,
   PAINT_FINISHES,
@@ -41,6 +41,18 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
   const [activeSheet, setActiveSheet] = useState<'none' | 'routes' | 'suspension'>('none');
   const currentRegion = getRegion(progress.selectedRegion);
 
+  useEffect(() => {
+    if (activeSheet === 'none') return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.code === 'Escape') {
+        e.preventDefault();
+        setActiveSheet('none');
+      }
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [activeSheet]);
+
   const applyPreset = (presetId: SuspensionPresetId) => {
     onUpdateSuspension({ ...SUSPENSION_PRESETS[presetId].config });
   };
@@ -78,7 +90,7 @@ export const TitleOverlay: React.FC<TitleOverlayProps> = ({
                 className="w-full py-3 px-5 rounded-xl bg-[#973305] hover:bg-[#B84A1E] active:scale-[0.98] text-[#FFFFFF] font-bold text-base border border-[#FFB59B]/35 shadow-lg transition-transform cursor-pointer flex items-center justify-center gap-2"
               >
                 <span>شروع سفر</span>
-                <span className="font-mono-num text-[11px] opacity-80 hidden sm:inline">
+                <span className="font-mono-num text-[11px] opacity-80 hidden lg:inline">
                   [Enter]
                 </span>
               </button>

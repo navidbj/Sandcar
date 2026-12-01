@@ -106,6 +106,7 @@ interface PoiVisual {
   poi: PoiDef;
   group: THREE.Group;
   animatedPart?: THREE.Object3D;
+  animatedBaseY?: number;
   beacon?: THREE.Mesh;
 }
 
@@ -165,6 +166,8 @@ export class KavirDesertScene {
   // Camera damping state
   private camPos = new THREE.Vector3(6, 4.5, 9);
   private camLook = new THREE.Vector3(0, 1.2, 0);
+  private lastCameraMode: CameraMode = 'chase';
+  private lastPhase: GamePhase = 'title';
   private titleOrbitAngle = 0.55;
   private animClockSec = 0;
 
@@ -580,7 +583,13 @@ export class KavirDesertScene {
       }
 
       this.poiRoot.add(g);
-      this.poiVisuals.push({ poi, group: g, animatedPart, beacon });
+      this.poiVisuals.push({
+        poi,
+        group: g,
+        animatedPart,
+        animatedBaseY: animatedPart ? animatedPart.position.y : undefined,
+        beacon,
+      });
     }
   }
 
@@ -716,9 +725,9 @@ export class KavirDesertScene {
       _sunColor.lerp(_color.setHex(0xff9b54), sunsetFactor * 0.75);
     }
     if (nightFactor > 0.01) {
-      _skyTop.lerp(_color.setHex(0x0c1322), nightFactor * 0.92);
-      _skyHorizon.lerp(_color.setHex(0x1f2536), nightFactor * 0.88);
-      _sunColor.lerp(_color.setHex(0x7c93b8), nightFactor);
+      _skyTop.lerp(_color.setHex(0x090f1d), nightFactor * 0.94);
+      _skyHorizon.lerp(_color.setHex(0x161c2b), nightFactor * 0.92);
+      _sunColor.lerp(_color.setHex(0x283652), nightFactor * 0.95);
     }
 
     // Sandstorm ochre haze override
@@ -736,14 +745,16 @@ export class KavirDesertScene {
     _fogColor.copy(_skyHorizon);
     this.fog.color.copy(_fogColor);
     const baseFar = this.qualityReduced ? 125 : 168;
-    const nightFar = baseFar * (1 - nightFactor * 0.35);
+    const nightFar = baseFar * (1 - nightFactor * 0.42);
     this.fog.near = Math.max(8, 38 * (1 - storm * 0.75));
     this.fog.far = Math.max(36, nightFar * (1 - storm * 0.68));
 
     this.sunLight.color.copy(_sunColor);
-    this.sunLight.intensity = Math.max(0.28, (1.9 - sunsetFactor * 0.35) * (1 - nightFactor * 0.82) * (1 - storm * 0.32));
-    this.hemiLight.intensity = Math.max(0.28, 0.72 * (1 - nightFactor * 0.62));
+    this.sunLight.intensity = Math.max(0.12, (1.9 - sunsetFactor * 0.35) * (1 - nightFactor * 0.9) * (1 - storm * 0.32));
+    this.hemiLight.intensity = Math.max(0.14, 0.72 * (1 - nightFactor * 0.78));
     this.hemiLight.color.copy(_skyTop);
+    // Dim studio IBL at night so desert floor genuinely darkens and headlights illuminate dunes
+    this.scene.environmentIntensity = Math.max(0.14, 1.0 - nightFactor * 0.84);
 
     this.skyMesh.position.set(state.x, state.y - 2, state.z);
     return nightFactor;
@@ -753,24 +764,27 @@ export class KavirDesertScene {
     const speed = Math.hypot(state.forwardSpeed, state.lateralSpeed);
     const surfDef = SURFACES[state.surface];
 
-    // Emit rear wheel dust plumes when driving
-    if (speed > 2.2) {
+    // Emit sand/dust plumes directly from grounded rear tire contact patches
+    if (speed > 2.0) {
       const sinH = Math.sin(state.heading);
       const cosH = Math.cos(state.heading);
-      const count = speed > 10 ? 2 : 1;
-      for (let k = 0; k < count; k++) {
-        const side = k === 0 ? -0.9 : 0.9;
-        const wx = state.x + cosH * side + sinH * 1.4;
-        const wz = state.z - sinH * side + cosH * 1.4;
-        const wy = state.y - 0.35;
+      const rearIndices = [2, 3] as const;
+      for (let k = 0; k < rearIndices.length; k++) {
+        const w = state.wheels[rearIndices[k]];
+        if (!w.grounded) continue;
+        if (speed < 9 && Math.random() > 0.55) continue;
+        const side = k === 0 ? -0.95 : 0.95;
+        const wx = state.x + cosH * side + sinH * 1.42;
+        const wz = state.z - sinH * side + cosH * 1.42;
+        const wy = w.groundY + 0.1;
         this.emitDust(
-          wx + (Math.random() - 0.5) * 0.3,
+          wx + (Math.random() - 0.5) * 0.25,
           wy,
-          wz + (Math.random() - 0.5) * 0.3,
-          (Math.random() - 0.5) * 1.6,
-          0.9 + Math.random() * 1.2 + speed * 0.06,
-          (Math.random() - 0.5) * 1.6,
-          surfDef.dustHex,
+          wz + (Math.random() - 0.5) * 0.25,
+          sinH * (1.2 + speed * 0.18) + (Math.random() - 0.5) * 1.4,
+          0.95 + Math.random() * 1.15 + speed * 0.06,
+          cosH * (1.2 + speed * 0.18) + (Math.random() - 0.5) * 1.4,
+          SURFACES[w.surface].dustHex,
         );
       }
     }
@@ -877,13 +891,15 @@ export class KavirDesertScene {
       _vecA.set(state.x - fwdX * dist, state.y + 3.45, state.z - fwdZ * dist);
       _vecB.set(state.x + fwdX * 7.5, state.y + 1.25, state.z + fwdZ * 7.5);
     } else if (cameraMode === 'hood') {
+      // Positioned cleanly ahead of roof rack/jerrycans looking over the hood bulge & bullbar
       desiredFov = 66 + Math.min(8, state.speedKmh * 0.1);
-      _vecA.set(state.x + fwdX * 0.35, state.y + 1.92, state.z + fwdZ * 0.35);
-      _vecB.set(state.x + fwdX * 18, state.y + 1.2 + state.pitch * 8, state.z + fwdZ * 18);
+      _vecA.set(state.x + fwdX * 1.05, state.y + 1.48, state.z + fwdZ * 1.05);
+      _vecB.set(state.x + fwdX * 18, state.y + 0.95 + state.pitch * 8, state.z + fwdZ * 18);
     } else if (cameraMode === 'overhead') {
+      // Framed so the vehicle stays comfortably clear above the bottom 4x4 strip on mobile landscape
       desiredFov = 54;
-      _vecA.set(state.x - fwdX * 10, state.y + 15.5, state.z - fwdZ * 10);
-      _vecB.set(state.x + fwdX * 6, state.y + 0.5, state.z + fwdZ * 6);
+      _vecA.set(state.x - fwdX * 8.5, state.y + 16.5, state.z - fwdZ * 8.5);
+      _vecB.set(state.x + fwdX * 3.0, state.y + 0.5, state.z + fwdZ * 3.0);
     } else {
       // 'cabin' passenger-side cinematic fender/door view
       desiredFov = 64;
@@ -901,9 +917,18 @@ export class KavirDesertScene {
       _vecA.y = camGround + 1.15;
     }
 
-    const posDamp = cameraMode === 'hood' || cameraMode === 'cabin' ? 1 - Math.exp(-18 * dt) : damp;
-    this.camPos.lerp(_vecA, posDamp);
-    this.camLook.lerp(_vecB, posDamp);
+    const snapped = cameraMode !== this.lastCameraMode || (this.lastPhase === 'title' && phase === 'playing');
+    this.lastCameraMode = cameraMode;
+    this.lastPhase = phase;
+
+    if (snapped) {
+      this.camPos.copy(_vecA);
+      this.camLook.copy(_vecB);
+    } else {
+      const posDamp = cameraMode === 'hood' || cameraMode === 'cabin' ? 1 - Math.exp(-18 * dt) : damp;
+      this.camPos.lerp(_vecA, posDamp);
+      this.camLook.lerp(_vecB, posDamp);
+    }
 
     // Decaying trauma*trauma camera shake on collisions / hard landings
     const shake = state.trauma * state.trauma;
@@ -956,14 +981,16 @@ export class KavirDesertScene {
       }
       if (pv.animatedPart) {
         pv.animatedPart.rotation.y += dt * 1.8;
-        pv.animatedPart.position.y += Math.sin(this.animClockSec * 3.2) * dt * 0.35;
+        if (pv.animatedBaseY !== undefined) {
+          pv.animatedPart.position.y = pv.animatedBaseY + Math.sin(this.animClockSec * 3.2) * 0.35;
+        }
       }
       if (pv.beacon && collected && pv.poi.type !== 'destination') {
         pv.beacon.visible = false;
       }
     }
 
-    this.vehicleRig.syncFromState(state, braking, nightFactor);
+    this.vehicleRig.syncFromState(state, braking, nightFactor, dt);
     if (phase === 'playing') {
       this.updateParticles(state, dt);
     }
@@ -1007,6 +1034,7 @@ export class KavirDesertScene {
     this.particleGeo.dispose();
     (this.particlePoints.material as THREE.Material).dispose();
     this.particleTex.dispose();
+    this.scene.environment?.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {
       this.container.removeChild(this.renderer.domElement);

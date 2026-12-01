@@ -4,9 +4,11 @@ import { getRegion, SUSPENSION_PRESETS } from './regions';
 import {
   buildHudSnapshot,
   createInitialVehicleState,
+  emitToast,
   stepVehicleSimulation,
   triggerRecoveryBoard,
 } from './physics';
+import { REGIONS } from './regions';
 
 const neutralInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
 const fullThrottle = { throttle: 1, brake: 0, steer: 0, handbrake: false };
@@ -102,4 +104,40 @@ test('HUD snapshot formats integer speed and bearing cleanly', () => {
   assert.equal(typeof snap.speedKmh, 'number');
   assert.equal(Math.floor(snap.speedKmh), snap.speedKmh);
   assert.ok(snap.targetDistMeters > 1000);
+});
+
+test('emitted toast auto-dismisses after ~3.5 seconds of simulation', () => {
+  const state = createInitialVehicleState('lut');
+  const susp = SUSPENSION_PRESETS.balanced.config;
+  emitToast(state, 'تست اعلان', 'teal');
+  assert.ok(state.toast !== null);
+  for (let i = 0; i < 60; i++) {
+    stepVehicleSimulation(state, neutralInput, 'lut', susp, 'survival', 1 / 60);
+  }
+  assert.ok(state.toast !== null, 'Toast should still be visible after 1s');
+  for (let i = 0; i < 180; i++) {
+    stepVehicleSimulation(state, neutralInput, 'lut', susp, 'survival', 1 / 60);
+  }
+  assert.equal(state.toast, null, 'Toast should auto-clear after 3.5s');
+});
+
+test('all 4 Iranian desert regions simulate sustained driving cleanly without NaN', () => {
+  const susp = SUSPENSION_PRESETS.balanced.config;
+  for (const region of REGIONS) {
+    const state = createInitialVehicleState(region.id);
+    for (let i = 0; i < 180; i++) {
+      const steer = Math.sin(i * 0.05) * 0.4;
+      stepVehicleSimulation(
+        state,
+        { throttle: 1, brake: 0, steer, handbrake: false },
+        region.id,
+        susp,
+        'survival',
+        1 / 60,
+      );
+    }
+    assert.ok(Number.isFinite(state.x) && Number.isFinite(state.y) && Number.isFinite(state.z), `${region.id} produced non-finite position`);
+    assert.ok(Number.isFinite(state.pitch) && Number.isFinite(state.roll), `${region.id} produced non-finite orientation`);
+    assert.ok(state.distanceTraveled > 15, `${region.id} should make meaningful forward progress`);
+  }
 });
