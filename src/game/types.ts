@@ -33,6 +33,7 @@ export interface PoiDef {
   radius: number;
   fuelAmount?: number;
   revealRadius?: number;
+  isProcedural?: boolean;
 }
 
 export interface Vec2 {

@@ -1,6 +1,11 @@
 import React, { useEffect, useRef } from 'react';
 import { getRegion } from '../game/regions';
-import { getSurfaceType, getTerrainColorRGB, getTerrainSlopeAndNormal } from '../game/terrain';
+import {
+  getPoisInRadius,
+  getSurfaceType,
+  getTerrainColorRGB,
+  getTerrainSlopeAndNormal,
+} from '../game/terrain';
 import type { RegionId, Vec2 } from '../game/types';
 
 export interface FogRevealZone {
@@ -125,8 +130,13 @@ export const Minimap: React.FC<MinimapProps> = ({
     ctx.stroke();
     ctx.restore();
 
-    // 3. Draw POIs (clamped to rim for destination / custom waypoint)
-    for (const poi of region.pois) {
+    // 3. Draw POIs (authored + endless procedural POIs, clamped to rim for destination)
+    const minimapPois = getPoisInRadius(carX, carZ, VIEW_RANGE_METERS + 40, regionId);
+    const destPoi = region.pois.find((p) => p.type === 'destination');
+    if (destPoi && !minimapPois.some((p) => p.id === destPoi.id)) {
+      minimapPois.push(destPoi);
+    }
+    for (const poi of minimapPois) {
       if (poi.type === 'fuel' && collectedPoiIds.includes(poi.id)) continue;
       const pos = worldToMini(poi.x, poi.z);
       const isTarget = poi.type === 'destination';

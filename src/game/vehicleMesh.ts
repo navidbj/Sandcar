@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { getPaintFinish } from './regions';
 import { WHEEL_OFFSETS, WHEEL_RADIUS } from './physics';
 import type { PaintFinishId, VehicleSimState } from './types';
@@ -87,8 +88,12 @@ export function createLandCruiserRig(
   const root = new THREE.Group();
   root.rotation.order = 'YXZ';
 
+  // Procedural fallback group (instant render while GLB loads or if GLB fails)
+  const proceduralRoot = new THREE.Group();
+  root.add(proceduralRoot);
+
   const bodyGroup = new THREE.Group();
-  root.add(bodyGroup);
+  proceduralRoot.add(bodyGroup);
 
   const paintDef = getPaintFinish(initialPaint);
 
@@ -423,7 +428,7 @@ export function createLandCruiserRig(
     steerPivot.position.set(off.lx, -0.18, off.lz);
     const spinGroup = buildOffroadWheelGroup(tireMat, chromeMat, steelMat, enableShadows, 1.0);
     steerPivot.add(spinGroup);
-    root.add(steerPivot);
+    proceduralRoot.add(steerPivot);
     wheelSteerPivots.push(steerPivot);
     wheelSpinMeshes.push(spinGroup);
   }
@@ -450,6 +455,96 @@ export function createLandCruiserRig(
   let antRollVel = 0;
   let prevFwdSpeed = 0;
 
+  // =========================================================================
+  // 8. ASYNC BLENDER GLB VEHICLE INTEGRATION (swaps over procedural fallback)
+  // =========================================================================
+  let currentPaintFinish: PaintFinishId = initialPaint;
+  let disposed = false;
+  let glbLoaded = false;
+  let glbGroup: THREE.Group | null = null;
+  let glbBodyPaintMat: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial | null = null;
+  let glbHeadlightMat: THREE.MeshStandardMaterial | null = null;
+  let glbTaillightMat: THREE.MeshStandardMaterial | null = null;
+  let glbDriveshaft: THREE.Object3D | null = null;
+  let glbAntenna: THREE.Object3D | null = null;
+  const glbSteerPivots: THREE.Group[] = [];
+  const glbWheelSpinNodes: THREE.Object3D[] = [];
+  const glbSprings: THREE.Object3D[] = [];
+
+  const gltfLoader = new GLTFLoader();
+  gltfLoader.load(
+    '/assets/models/vehicles/landcruiser.glb',
+    (gltf) => {
+      if (disposed) return;
+      const model = gltf.scene;
+
+      model.traverse((obj) => {
+        if ((obj as THREE.Mesh).isMesh) {
+          const m = obj as THREE.Mesh;
+          m.castShadow = enableShadows;
+          m.receiveShadow = true;
+          const mats = Array.isArray(m.material) ? m.material : [m.material];
+          for (const mat of mats) {
+            if (!mat) continue;
+            if (mat.name === 'Mat_Body_Paint') {
+              glbBodyPaintMat = mat as THREE.MeshStandardMaterial;
+              glbBodyPaintMat.color.setHex(getPaintFinish(currentPaintFinish).hex);
+            } else if (mat.name === 'Mat_Headlight') {
+              glbHeadlightMat = mat as THREE.MeshStandardMaterial;
+            } else if (mat.name === 'Mat_Taillight') {
+              glbTaillightMat = mat as THREE.MeshStandardMaterial;
+            }
+          }
+        }
+      });
+
+      const wheelNames = ['Wheel_FL', 'Wheel_FR', 'Wheel_RL', 'Wheel_RR'] as const;
+      const caliperNames = ['Caliper_FL', 'Caliper_FR', 'Caliper_RL', 'Caliper_RR'] as const;
+      const springNames = ['Spring_FL', 'Spring_FR', 'Spring_RL', 'Spring_RR'] as const;
+
+      for (let i = 0; i < 4; i++) {
+        const off = WHEEL_OFFSETS[i];
+        const wheelNode = model.getObjectByName(wheelNames[i]);
+        const caliperNode = model.getObjectByName(caliperNames[i]);
+        const springNode = model.getObjectByName(springNames[i]);
+
+        const steerPivot = new THREE.Group();
+        steerPivot.position.set(off.lx, -0.176, off.lz);
+        model.add(steerPivot);
+
+        if (wheelNode) {
+          wheelNode.position.set(0, 0, 0);
+          steerPivot.add(wheelNode);
+          glbWheelSpinNodes.push(wheelNode);
+        } else {
+          glbWheelSpinNodes.push(new THREE.Group());
+        }
+
+        if (caliperNode) {
+          caliperNode.position.set(0, 0, 0);
+          steerPivot.add(caliperNode);
+        }
+
+        glbSteerPivots.push(steerPivot);
+        if (springNode) {
+          glbSprings.push(springNode);
+        }
+      }
+
+      glbDriveshaft = model.getObjectByName('Driveshaft') ?? null;
+      glbAntenna = model.getObjectByName('Antenna_Pivot') ?? null;
+
+      glbGroup = model;
+      root.add(glbGroup);
+      proceduralRoot.visible = false;
+      glbLoaded = true;
+    },
+    undefined,
+    () => {
+      // Keep procedural fallback if GLB fails to load
+    },
+  );
+
   return {
     root,
     bodyGroup,
@@ -464,8 +559,12 @@ export function createLandCruiserRig(
     headlightMaterial,
     headlightSpots,
     setPaintFinish(finish: PaintFinishId) {
+      currentPaintFinish = finish;
       const def = getPaintFinish(finish);
       paintMaterial.color.setHex(def.hex);
+      if (glbBodyPaintMat) {
+        glbBodyPaintMat.color.setHex(def.hex);
+      }
     },
     syncFromState(state: VehicleSimState, braking: boolean, nightFactor: number, dt: number) {
       root.position.set(state.x, state.y, state.z);
@@ -476,17 +575,29 @@ export function createLandCruiserRig(
         const w = state.wheels[i];
         const off = WHEEL_OFFSETS[i];
         const travelY = -0.34 + w.compression * 0.38;
-        wheelSteerPivots[i].position.set(off.lx, travelY, off.lz);
-        wheelSteerPivots[i].rotation.y = w.steerAngle;
-        wheelSpinMeshes[i].rotation.x = -w.spinAngle;
-
-        // Compress red coil spring visually as suspension travels upward
         const springScale = Math.max(0.55, Math.min(1.32, 1.28 - w.compression * 0.62));
-        coilSprings[i].scale.set(1, springScale, 1);
+
+        if (glbLoaded && glbSteerPivots.length === 4) {
+          glbSteerPivots[i].position.set(off.lx, travelY, off.lz);
+          glbSteerPivots[i].rotation.y = w.steerAngle;
+          glbWheelSpinNodes[i].rotation.x = -w.spinAngle;
+          if (glbSprings[i]) {
+            glbSprings[i].scale.set(1, springScale, 1);
+          }
+        } else {
+          wheelSteerPivots[i].position.set(off.lx, travelY, off.lz);
+          wheelSteerPivots[i].rotation.y = w.steerAngle;
+          wheelSpinMeshes[i].rotation.x = -w.spinAngle;
+          coilSprings[i].scale.set(1, springScale, 1);
+        }
       }
 
       // Spin undercarriage chrome driveshaft proportionally to forward velocity
-      driveshaft.rotation.z += state.forwardSpeed * dt * 5.2;
+      if (glbLoaded && glbDriveshaft) {
+        glbDriveshaft.rotation.z += state.forwardSpeed * dt * 5.2;
+      } else {
+        driveshaft.rotation.z += state.forwardSpeed * dt * 5.2;
+      }
 
       // Second-order spring-damper physics jiggle for rear whip radio antenna!
       const safeDt = Math.min(0.05, Math.max(0.004, dt));
@@ -504,14 +615,26 @@ export function createLandCruiserRig(
       antRollVel += ((targetAntRoll - antRoll) * 62 - antRollVel * 5.2) * safeDt;
       antPitch += antPitchVel * safeDt;
       antRoll += antRollVel * safeDt;
-      antennaPivot.rotation.set(antPitch, 0, antRoll);
+      if (glbLoaded && glbAntenna) {
+        glbAntenna.rotation.set(antPitch, 0, antRoll);
+      } else {
+        antennaPivot.rotation.set(antPitch, 0, antRoll);
+      }
 
       // Brake lights glow bright red when braking
-      brakeLightMaterial.emissiveIntensity = braking ? 2.6 : 0.3;
+      const brakeEmissive = braking ? 2.6 : 0.3;
+      brakeLightMaterial.emissiveIntensity = brakeEmissive;
+      if (glbTaillightMat) {
+        glbTaillightMat.emissiveIntensity = brakeEmissive;
+      }
 
       // Headlights & 4 roof spotlights automatically brighten at dusk/night
       const beamPower = nightFactor > 0.15 ? nightFactor * 42 : 0;
-      headlightMaterial.emissiveIntensity = 0.65 + nightFactor * 2.4;
+      const headEmissive = 0.65 + nightFactor * 2.4;
+      headlightMaterial.emissiveIntensity = headEmissive;
+      if (glbHeadlightMat) {
+        glbHeadlightMat.emissiveIntensity = headEmissive;
+      }
       for (const spot of headlightSpots) {
         spot.intensity = beamPower;
       }
@@ -532,6 +655,7 @@ export function createLandCruiserRig(
       );
     },
     dispose() {
+      disposed = true;
       root.traverse((obj) => {
         if ((obj as THREE.Mesh).isMesh) {
           const m = obj as THREE.Mesh;

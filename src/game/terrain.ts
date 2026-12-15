@@ -1,5 +1,5 @@
 import { getRegion, SURFACES } from './regions';
-import type { RegionDef, RegionId, SurfaceId } from './types';
+import type { PoiDef, PoiType, RegionDef, RegionId, SurfaceId } from './types';
 
 function hash2D(ix: number, iz: number, seed: number): number {
   let n = Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041);
@@ -88,24 +88,272 @@ export function distanceToTrail(x: number, z: number, region: RegionDef): number
   return Math.sqrt(minSq);
 }
 
+export const POI_MACRO_CELL_SIZE = 420;
+
+const PROCEDURAL_POI_NAMES: Record<Exclude<PoiType, 'destination'>, string[]> = {
+  fuel: ['انبار سوخت صحرایی', 'مخزن ذخیره کویر', 'بشکه‌های سوخت متروکه'],
+  oasis: ['چشمه کویری', 'چاه آب کاروانی', 'واحه پنهان'],
+  camp: ['پناهگاه صحرا', 'کمپ اضطراری', 'ایستگاه بادیه‌نشین'],
+  landmark: ['خرابه‌های کاروانسرا', 'ستون سنگی باستانی', 'میل راهنمای قدیم'],
+  viewpoint: ['تپه دیدبانی', 'قله بادگیر', 'نقطه رصد کویر'],
+  hazard: ['شوره‌زار داغ', 'حوزه حرارتی کویر', 'باتلاق نمکی پنهان'],
+};
+
+/**
+ * Deterministic endless survival POI per 420m x 420m macro-cell.
+ * Does not sample terrain height to avoid any circular dependency with poiFlattenFactor.
+ */
+export function getMacroCellPoi(
+  mx: number,
+  mz: number,
+  regionId: RegionId,
+): PoiDef | null {
+  const region = getRegion(regionId);
+  const h0 = hash2D(mx, mz, region.seed + 42013);
+  if (h0 > 0.72) return null;
+
+  const h1 = hash2D(mx, mz, region.seed + 13001);
+  const h2 = hash2D(mx, mz, region.seed + 27103);
+  const h3 = hash2D(mx, mz, region.seed + 55109);
+  const h4 = hash2D(mx, mz, region.seed + 79111);
+
+  const px = (mx + 0.2 + h1 * 0.6) * POI_MACRO_CELL_SIZE;
+  const pz = (mz + 0.2 + h2 * 0.6) * POI_MACRO_CELL_SIZE;
+
+  // Keep origin spawn area clean for authored starting camp
+  if (px * px + pz * pz < 280 * 280) return null;
+
+  // Avoid overlapping authored region POIs near origin
+  for (let i = 0; i < region.pois.length; i++) {
+    const p = region.pois[i];
+    const dx = px - p.x;
+    const dz = pz - p.z;
+    if (dx * dx + dz * dz < 160 * 160) return null;
+  }
+
+  let type: Exclude<PoiType, 'destination'>;
+  if (h3 < 0.34) type = 'fuel';
+  else if (h3 < 0.52) type = 'oasis';
+  else if (h3 < 0.66) type = 'camp';
+  else if (h3 < 0.82) type = 'landmark';
+  else if (h3 < 0.90) type = 'viewpoint';
+  else type = 'hazard';
+
+  const names = PROCEDURAL_POI_NAMES[type];
+  const nameFa = names[Math.floor(h4 * names.length) % names.length];
+
+  const radius =
+    type === 'camp'
+      ? 22
+      : type === 'oasis'
+        ? 20
+        : type === 'fuel'
+          ? 14
+          : type === 'hazard'
+            ? 95 + Math.floor(h4 * 40)
+            : 18;
+
+  return {
+    id: `proc-${regionId}-${mx}_${mz}`,
+    type,
+    nameFa,
+    x: px,
+    z: pz,
+    radius,
+    fuelAmount: type === 'fuel' ? 22 + Math.floor(h4 * 7) : undefined,
+    revealRadius: type === 'viewpoint' ? 580 : type === 'camp' ? 340 : undefined,
+    isProcedural: true,
+  };
+}
+
+/** Query all authored + endless procedural POIs within `radius` meters of (x, z) */
+export function getPoisInRadius(
+  x: number,
+  z: number,
+  radius: number,
+  regionId: RegionId,
+): PoiDef[] {
+  const region = getRegion(regionId);
+  const rSq = radius * radius;
+  const out: PoiDef[] = [];
+
+  for (let i = 0; i < region.pois.length; i++) {
+    const p = region.pois[i];
+    const dx = p.x - x;
+    const dz = p.z - z;
+    if (dx * dx + dz * dz <= rSq) {
+      out.push(p);
+    }
+  }
+
+  const minMx = Math.floor((x - radius) / POI_MACRO_CELL_SIZE);
+  const maxMx = Math.floor((x + radius) / POI_MACRO_CELL_SIZE);
+  const minMz = Math.floor((z - radius) / POI_MACRO_CELL_SIZE);
+  const maxMz = Math.floor((z + radius) / POI_MACRO_CELL_SIZE);
+
+  for (let mz = minMz; mz <= maxMz; mz++) {
+    for (let mx = minMx; mx <= maxMx; mx++) {
+      const p = getMacroCellPoi(mx, mz, regionId);
+      if (!p) continue;
+      const dx = p.x - x;
+      const dz = p.z - z;
+      if (dx * dx + dz * dz <= rSq) {
+        out.push(p);
+      }
+    }
+  }
+
+  return out;
+}
+
+export function getPoiElevation(poi: PoiDef, regionId: RegionId): number {
+  return getTerrainHeight(poi.x, poi.z, regionId);
+}
+
 /** Smooth flattening factor (0 = flat pad at POI/spawn, 1 = natural terrain) */
 function poiFlattenFactor(x: number, z: number, region: RegionDef): number {
   let factor = 1;
-  for (let i = 0; i < region.pois.length; i++) {
-    const p = region.pois[i];
-    if (p.type === 'hazard') continue;
+
+  const applyPad = (p: PoiDef) => {
+    if (p.type === 'hazard') return;
     const dx = x - p.x;
     const dz = z - p.z;
     const dist = Math.sqrt(dx * dx + dz * dz);
     const pad = p.type === 'camp' || p.type === 'destination' ? 14 : 11;
     const blend = 18;
-    if (dist < pad) return 0;
+    if (dist < pad) {
+      factor = 0;
+      return;
+    }
     if (dist < pad + blend) {
       const f = smoothstep((dist - pad) / blend);
       if (f < factor) factor = f;
     }
+  };
+
+  for (let i = 0; i < region.pois.length; i++) {
+    applyPad(region.pois[i]);
+    if (factor === 0) return 0;
   }
+
+  const mx0 = Math.floor(x / POI_MACRO_CELL_SIZE);
+  const mz0 = Math.floor(z / POI_MACRO_CELL_SIZE);
+  for (let dmz = -1; dmz <= 1; dmz++) {
+    for (let dmx = -1; dmx <= 1; dmx++) {
+      const p = getMacroCellPoi(mx0 + dmx, mz0 + dmz, region.id);
+      if (p) {
+        applyPad(p);
+        if (factor === 0) return 0;
+      }
+    }
+  }
+
   return factor;
+}
+
+export interface BiomeWeights {
+  lut: number;
+  kaluts: number;
+  maranjab: number;
+  rig_jenn: number;
+}
+
+/**
+ * Smooth macro-biome weights for endless desert exploration.
+ * Inside r <= 1850m around origin, 100% of the selected starting region is preserved.
+ * Beyond 1850m, biomes transition seamlessly across all 4 desert archetypes.
+ */
+export function getBiomeWeights(x: number, z: number, regionId: RegionId): BiomeWeights {
+  const rOrigin = Math.hypot(x, z);
+  const startWeights: BiomeWeights = {
+    lut: regionId === 'lut' ? 1 : 0,
+    kaluts: regionId === 'kaluts' ? 1 : 0,
+    maranjab: regionId === 'maranjab' ? 1 : 0,
+    rig_jenn: regionId === 'rig_jenn' ? 1 : 0,
+  };
+
+  if (rOrigin <= 1850) {
+    return startWeights;
+  }
+
+  const region = getRegion(regionId);
+  const regionBlend = smoothstep(Math.min(1, (rOrigin - 1850) / 800));
+
+  const nx = fbm2D(x * 0.00028, z * 0.00028, region.seed + 9101, 2);
+  const nz = fbm2D(x * 0.00028, z * 0.00028, region.seed + 9703, 2);
+  const tx = smoothstep(Math.max(0, Math.min(1, (nx - 0.25) / 0.5)));
+  const tz = smoothstep(Math.max(0, Math.min(1, (nz - 0.25) / 0.5)));
+
+  const macroLut = (1 - tx) * (1 - tz);
+  const macroKaluts = tx * (1 - tz);
+  const macroMaranjab = (1 - tx) * tz;
+  const macroRig = tx * tz;
+
+  return {
+    lut: startWeights.lut * (1 - regionBlend) + macroLut * regionBlend,
+    kaluts: startWeights.kaluts * (1 - regionBlend) + macroKaluts * regionBlend,
+    maranjab: startWeights.maranjab * (1 - regionBlend) + macroMaranjab * regionBlend,
+    rig_jenn: startWeights.rig_jenn * (1 - regionBlend) + macroRig * regionBlend,
+  };
+}
+
+export function getDominantBiome(x: number, z: number, regionId: RegionId): RegionId {
+  const w = getBiomeWeights(x, z, regionId);
+  let bestId: RegionId = 'lut';
+  let bestW = w.lut;
+  if (w.kaluts > bestW) {
+    bestW = w.kaluts;
+    bestId = 'kaluts';
+  }
+  if (w.maranjab > bestW) {
+    bestW = w.maranjab;
+    bestId = 'maranjab';
+  }
+  if (w.rig_jenn > bestW) {
+    bestId = 'rig_jenn';
+  }
+  return bestId;
+}
+
+function getBiomeHeight(
+  x: number,
+  z: number,
+  biomeId: RegionId,
+  s: number,
+  trailTame: number,
+): number {
+  if (biomeId === 'lut') {
+    const warp = (valueNoise2D(x * 0.005, z * 0.005, s + 19) - 0.5) * 38;
+    const broad = fbm2D((x + warp) * 0.0055, z * 0.0042, s, 3);
+    const duneWave = barchanProfile(x * 0.011 + z * 0.0055 + warp * 0.016);
+    const basin = fbm2D(x * 0.0032, z * 0.0032, s + 501, 2);
+    const duneMask = 0.35 + 0.65 * smoothstep(Math.max(0, Math.min(1, (basin - 0.32) / 0.38)));
+    return (broad - 0.32) * 11.5 + duneWave * 9.5 * duneMask;
+  }
+  if (biomeId === 'kaluts') {
+    const warpX = (valueNoise2D(x * 0.0055, z * 0.0055, s + 7) - 0.5) * 26;
+    const ridge = ridged2D((x + warpX) * 0.0095, z * 0.0038, s, 3);
+    const rawWall = Math.max(0, ridge - 0.3) * 21.5;
+    const stepSize = 2.5;
+    const stepped = Math.floor(rawWall / stepSize) * stepSize;
+    const terraced = rawWall * 0.45 + stepped * 0.55;
+    const valleyFloor = (fbm2D(x * 0.006, z * 0.006, s + 88, 2) - 0.5) * 3.0;
+    return valleyFloor + terraced * trailTame;
+  }
+  if (biomeId === 'maranjab') {
+    const saltMask = fbm2D(x * 0.0038, z * 0.0038, s + 211, 2);
+    const duneMask = smoothstep(Math.max(0, Math.min(1, (saltMask - 0.42) / 0.32)));
+    const dunes = fbm2D(x * 0.011, z * 0.0085, s, 3) * 9.0 * duneMask;
+    const micro = (valueNoise2D(x * 0.025, z * 0.025, s + 77) - 0.5) * 0.45;
+    return dunes + micro;
+  }
+  // rig_jenn
+  const warp = (fbm2D(x * 0.004, z * 0.004, s + 31, 2) - 0.5) * 52;
+  const u = x * 0.011 + z * 0.0075 + warp * 0.018;
+  const v = x * 0.0055 - z * 0.0085 + warp * 0.01;
+  const crescent = barchanProfile(u) * (0.65 + 0.35 * Math.sin(v * Math.PI * 2));
+  const macro = fbm2D(x * 0.0035, z * 0.0035, s + 409, 3) * 7.5;
+  return macro + crescent * 13.5 * (0.55 + 0.45 * trailTame);
 }
 
 export function getTerrainHeight(x: number, z: number, regionId: RegionId): number {
@@ -116,43 +364,12 @@ export function getTerrainHeight(x: number, z: number, regionId: RegionId): numb
   // Trail gently tames extreme peaks so players always have a drivable expedition corridor
   const trailTame = trailDist < 18 ? 0.35 + 0.65 * smoothstep(Math.max(0, (trailDist - 5) / 13)) : 1;
 
+  const w = getBiomeWeights(x, z, regionId);
   let h = 0;
-
-  if (regionId === 'lut') {
-    // Wind-stretched desert dunes + broad gravel hamada basins + visible rolling ridges
-    const warp = (valueNoise2D(x * 0.005, z * 0.005, s + 19) - 0.5) * 38;
-    const broad = fbm2D((x + warp) * 0.0055, z * 0.0042, s, 3);
-    const duneWave = barchanProfile(x * 0.011 + z * 0.0055 + warp * 0.016);
-    const basin = fbm2D(x * 0.0032, z * 0.0032, s + 501, 2);
-    const duneMask = 0.35 + 0.65 * smoothstep(Math.max(0, Math.min(1, (basin - 0.32) / 0.38)));
-    h = (broad - 0.32) * 11.5 + duneWave * 9.5 * duneMask;
-  } else if (regionId === 'kaluts') {
-    // Ridged clay yardangs with terraced erosion steps & narrow corridors
-    const warpX = (valueNoise2D(x * 0.0055, z * 0.0055, s + 7) - 0.5) * 26;
-    const ridge = ridged2D((x + warpX) * 0.0095, z * 0.0038, s, 3);
-    const rawWall = Math.max(0, ridge - 0.3) * 21.5;
-    // Terraced erosion steps blended with smooth slope
-    const stepSize = 2.5;
-    const stepped = Math.floor(rawWall / stepSize) * stepSize;
-    const terraced = rawWall * 0.45 + stepped * 0.55;
-    const valleyFloor = (fbm2D(x * 0.006, z * 0.006, s + 88, 2) - 0.5) * 3.0;
-    h = valleyFloor + terraced * trailTame;
-  } else if (regionId === 'maranjab') {
-    // Low salt lake basin + scattered rolling dunes along flanks
-    const saltMask = fbm2D(x * 0.0038, z * 0.0038, s + 211, 2);
-    const duneMask = smoothstep(Math.max(0, Math.min(1, (saltMask - 0.42) / 0.32)));
-    const dunes = fbm2D(x * 0.011, z * 0.0085, s, 3) * 9.0 * duneMask;
-    const micro = (valueNoise2D(x * 0.025, z * 0.025, s + 77) - 0.5) * 0.45;
-    h = dunes + micro;
-  } else {
-    // Rig-e Jenn: Tall asymmetrical barchan crescent dunes + wind corridors
-    const warp = (fbm2D(x * 0.004, z * 0.004, s + 31, 2) - 0.5) * 52;
-    const u = x * 0.011 + z * 0.0075 + warp * 0.018;
-    const v = x * 0.0055 - z * 0.0085 + warp * 0.01;
-    const crescent = barchanProfile(u) * (0.65 + 0.35 * Math.sin(v * Math.PI * 2));
-    const macro = fbm2D(x * 0.0035, z * 0.0035, s + 409, 3) * 7.5;
-    h = macro + crescent * 13.5 * (0.55 + 0.45 * trailTame);
-  }
+  if (w.lut > 0.001) h += w.lut * getBiomeHeight(x, z, 'lut', s, trailTame);
+  if (w.kaluts > 0.001) h += w.kaluts * getBiomeHeight(x, z, 'kaluts', s, trailTame);
+  if (w.maranjab > 0.001) h += w.maranjab * getBiomeHeight(x, z, 'maranjab', s, trailTame);
+  if (w.rig_jenn > 0.001) h += w.rig_jenn * getBiomeHeight(x, z, 'rig_jenn', s, trailTame);
 
   // Smoothly flatten spawn/POI pads to a clean base elevation
   const baseElevation = 0.6;
@@ -196,8 +413,10 @@ export function getSurfaceType(
     return 6; // مسیل خاکی (trail)
   }
 
-  // Hazard zones for wet salt marshes in Maranjab & Rig-e Jenn
-  if (regionId === 'maranjab' || regionId === 'rig_jenn') {
+  const domBiome = getDominantBiome(x, z, regionId);
+
+  // Hazard zones for wet salt marshes in Maranjab & Rig-e Jenn (and procedural salt hazards)
+  if (domBiome === 'maranjab' || domBiome === 'rig_jenn') {
     for (let i = 0; i < region.pois.length; i++) {
       const p = region.pois[i];
       if (p.type === 'hazard') {
@@ -208,9 +427,23 @@ export function getSurfaceType(
         }
       }
     }
+    const mx0 = Math.floor(x / POI_MACRO_CELL_SIZE);
+    const mz0 = Math.floor(z / POI_MACRO_CELL_SIZE);
+    for (let dmz = -1; dmz <= 1; dmz++) {
+      for (let dmx = -1; dmx <= 1; dmx++) {
+        const p = getMacroCellPoi(mx0 + dmx, mz0 + dmz, regionId);
+        if (p && p.type === 'hazard') {
+          const dx = x - p.x;
+          const dz = z - p.z;
+          if (dx * dx + dz * dz < p.radius * p.radius) {
+            return 4;
+          }
+        }
+      }
+    }
   }
 
-  if (regionId === 'maranjab') {
+  if (domBiome === 'maranjab') {
     const saltMask = fbm2D(x * 0.003, z * 0.003, s + 211, 2);
     if (saltMask < 0.5 && height < 1.6) {
       const wet = valueNoise2D(x * 0.014, z * 0.014, s + 613);
@@ -219,13 +452,13 @@ export function getSurfaceType(
     return height > 3.2 ? 0 : 1;
   }
 
-  if (regionId === 'kaluts') {
+  if (domBiome === 'kaluts') {
     if (slope > 0.34 || height > 4.2) return 5; // صخره و کلوت
     const gravel = valueNoise2D(x * 0.018, z * 0.018, s + 333);
     return gravel > 0.45 ? 2 : 1;
   }
 
-  if (regionId === 'rig_jenn') {
+  if (domBiome === 'rig_jenn') {
     if (height > 5.4 || slope > 0.25) return 0; // ماسه‌ی نرم (deep barchan sand)
     return 1; // firm sand in inter-dune troughs
   }
@@ -289,13 +522,6 @@ export function getCellObstacle(
 ): ObstacleInstance | null {
   const region = getRegion(regionId);
   const h0 = hash2D(cx, cz, region.seed + 7717);
-
-  // Region-specific obstacle density
-  const rockThreshold = regionId === 'kaluts' ? 0.16 : regionId === 'lut' ? 0.11 : regionId === 'maranjab' ? 0.06 : 0.05;
-  const bushThreshold = rockThreshold + (regionId === 'lut' || regionId === 'maranjab' ? 0.13 : 0.06);
-
-  if (h0 > bushThreshold) return null;
-
   const h1 = hash2D(cx, cz, region.seed + 1103);
   const h2 = hash2D(cx, cz, region.seed + 2591);
   const h3 = hash2D(cx, cz, region.seed + 4447);
@@ -304,7 +530,15 @@ export function getCellObstacle(
   const x = (cx + 0.15 + h1 * 0.7) * OBSTACLE_CELL_SIZE;
   const z = (cz + 0.15 + h2 * 0.7) * OBSTACLE_CELL_SIZE;
 
-  // Keep spawn area, POIs, and the main dirt trail obstacle-free!
+  const domBiome = getDominantBiome(x, z, regionId);
+
+  // Biome-specific obstacle density
+  const rockThreshold = domBiome === 'kaluts' ? 0.16 : domBiome === 'lut' ? 0.11 : domBiome === 'maranjab' ? 0.06 : 0.05;
+  const bushThreshold = rockThreshold + (domBiome === 'lut' || domBiome === 'maranjab' ? 0.13 : 0.06);
+
+  if (h0 > bushThreshold) return null;
+
+  // Keep spawn area, POIs (authored & procedural), and the main dirt trail obstacle-free!
   if (x * x + z * z < 36 * 36) return null;
   if (distanceToTrail(x, z, region) < 12) return null;
   for (let i = 0; i < region.pois.length; i++) {
@@ -313,6 +547,18 @@ export function getCellObstacle(
     const dx = x - p.x;
     const dz = z - p.z;
     if (dx * dx + dz * dz < 26 * 26) return null;
+  }
+  const mx0 = Math.floor(x / POI_MACRO_CELL_SIZE);
+  const mz0 = Math.floor(z / POI_MACRO_CELL_SIZE);
+  for (let dmz = -1; dmz <= 1; dmz++) {
+    for (let dmx = -1; dmx <= 1; dmx++) {
+      const p = getMacroCellPoi(mx0 + dmx, mz0 + dmz, regionId);
+      if (p && p.type !== 'hazard') {
+        const dx = x - p.x;
+        const dz = z - p.z;
+        if (dx * dx + dz * dz < 26 * 26) return null;
+      }
+    }
   }
 
   const y = getTerrainHeight(x, z, regionId);
@@ -348,5 +594,50 @@ export function getNearbyObstacles(
       if (obs) out.push(obs);
     }
   }
+  return out;
+}
+
+export interface SolidCollider {
+  kind: 'rock' | 'ruin' | 'camp' | 'oasis' | 'fuel' | 'viewpoint';
+  x: number;
+  z: number;
+  radius: number;
+}
+
+/** Query all solid colliders (boulders + solid POI structures) near (x, z) */
+export function getNearbySolidColliders(
+  x: number,
+  z: number,
+  regionId: RegionId,
+  queryRadius = 45,
+): SolidCollider[] {
+  const out: SolidCollider[] = [];
+  const cellRad = Math.max(1, Math.ceil(queryRadius / OBSTACLE_CELL_SIZE));
+  const obstacles = getNearbyObstacles(x, z, regionId, cellRad);
+  for (let i = 0; i < obstacles.length; i++) {
+    const obs = obstacles[i];
+    if (obs.kind === 'rock') {
+      out.push({ kind: 'rock', x: obs.x, z: obs.z, radius: obs.radius });
+    }
+  }
+
+  const pois = getPoisInRadius(x, z, queryRadius, regionId);
+  for (let i = 0; i < pois.length; i++) {
+    const p = pois[i];
+    if (p.type === 'hazard' || p.type === 'destination') continue;
+    if (p.type === 'camp') {
+      // Offset tent collider so player never spawns inside it at (0, 0)
+      out.push({ kind: 'camp', x: p.x + 8, z: p.z - 6, radius: 2.6 });
+    } else if (p.type === 'landmark') {
+      out.push({ kind: 'ruin', x: p.x, z: p.z, radius: 2.1 });
+    } else if (p.type === 'oasis') {
+      out.push({ kind: 'oasis', x: p.x + 4.5, z: p.z + 3.5, radius: 1.7 });
+    } else if (p.type === 'fuel') {
+      out.push({ kind: 'fuel', x: p.x + 3.5, z: p.z, radius: 1.3 });
+    } else if (p.type === 'viewpoint') {
+      out.push({ kind: 'viewpoint', x: p.x - 4, z: p.z - 4, radius: 1.5 });
+    }
+  }
+
   return out;
 }

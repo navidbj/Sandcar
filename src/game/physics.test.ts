@@ -7,7 +7,10 @@ import {
   emitToast,
   stepVehicleSimulation,
   triggerRecoveryBoard,
+  WHEEL_OFFSETS,
+  WHEEL_RADIUS,
 } from './physics';
+import { getNearbySolidColliders, getPoisInRadius, getTerrainHeight } from './terrain';
 import { REGIONS } from './regions';
 
 const neutralInput = { throttle: 0, brake: 0, steer: 0, handbrake: false };
@@ -140,4 +143,89 @@ test('all 4 Iranian desert regions simulate sustained driving cleanly without Na
     assert.ok(Number.isFinite(state.pitch) && Number.isFinite(state.roll), `${region.id} produced non-finite orientation`);
     assert.ok(state.distanceTraveled > 15, `${region.id} should make meaningful forward progress`);
   }
+});
+
+test('vehicle drives endlessly past legacy worldRadius without clamping', () => {
+  const region = getRegion('lut');
+  const state = createInitialVehicleState('lut');
+  state.x = 0;
+  state.z = -(region.worldRadius + 900);
+  state.y = getTerrainHeight(state.x, state.z, 'lut') + 0.62;
+  const startZ = state.z;
+  const susp = SUSPENSION_PRESETS.balanced.config;
+
+  for (let i = 0; i < 120; i++) {
+    stepVehicleSimulation(state, fullThrottle, 'lut', susp, 'survival', 1 / 60);
+  }
+  assert.ok(
+    state.z < startZ - 10,
+    `Expected endless movement past worldRadius (${region.worldRadius}), got z=${state.z}`,
+  );
+});
+
+test('4-wheel suspension keeps tires planted on sand with zero floating or sinking', () => {
+  const susp = SUSPENSION_PRESETS.soft.config; // test non-default rideHeight = 1.12
+  const state = createInitialVehicleState('lut');
+  // Drive onto uneven dune terrain
+  state.x = 180;
+  state.z = -410;
+  state.y = getTerrainHeight(state.x, state.z, 'lut') + 0.62 * susp.rideHeight;
+
+  for (let i = 0; i < 90; i++) {
+    stepVehicleSimulation(state, { throttle: 0.4, brake: 0, steer: 0, handbrake: false }, 'lut', susp, 'survival', 1 / 60);
+  }
+
+  const cosPR = Math.cos(state.pitch) * Math.cos(state.roll);
+  const sinP = Math.sin(state.pitch);
+  const sinR = Math.sin(state.roll);
+  const cosP = Math.cos(state.pitch);
+
+  for (let i = 0; i < 4; i++) {
+    const w = state.wheels[i];
+    const off = WHEEL_OFFSETS[i];
+    const travelY = -0.34 + w.compression * 0.38;
+    const tireBottomY =
+      state.y +
+      off.lx * sinR * cosP -
+      off.lz * sinP +
+      (travelY - WHEEL_RADIUS) * cosPR;
+    const err = Math.abs(tireBottomY - w.groundY);
+    assert.ok(err < 0.06, `Wheel ${i} tire bottom should sit cleanly on groundY (err=${err.toFixed(4)}m)`);
+  }
+});
+
+test('solid obstacles physically block/deflect the car and procedural far POIs work', () => {
+  const susp = SUSPENSION_PRESETS.balanced.config;
+  const state = createInitialVehicleState('kaluts');
+  // Find a rock collider near (250, -350)
+  const cols = getNearbySolidColliders(250, -350, 'kaluts', 120);
+  const rock = cols.find((c) => c.kind === 'rock');
+  assert.ok(rock, 'Expected a solid rock collider in kaluts');
+
+  // Place car 6m south of rock, heading north (-Z) straight into it
+  state.x = rock.x;
+  state.z = rock.z + rock.radius + 6;
+  state.y = getTerrainHeight(state.x, state.z, 'kaluts') + 0.62;
+  state.heading = 0;
+  state.forwardSpeed = 12;
+
+  for (let i = 0; i < 60; i++) {
+    stepVehicleSimulation(state, fullThrottle, 'kaluts', susp, 'survival', 1 / 60);
+  }
+  const distToRock = Math.hypot(state.x - rock.x, state.z - rock.z);
+  assert.ok(distToRock >= rock.radius + 0.9, `Car should not pass through rock (dist=${distToRock}, r=${rock.radius})`);
+  assert.ok(state.hullHealth < 100, 'High-speed rock impact should damage hull');
+
+  // Test procedural fuel POI far from origin
+  const farPois = getPoisInRadius(8000, -8000, 1200, 'lut');
+  const farFuel = farPois.find((p) => p.type === 'fuel');
+  assert.ok(farFuel, 'Expected a procedural fuel POI far from origin');
+  const fuelState = createInitialVehicleState('lut');
+  fuelState.fuel = 8;
+  fuelState.x = farFuel.x;
+  fuelState.z = farFuel.z;
+  fuelState.y = getTerrainHeight(farFuel.x, farFuel.z, 'lut') + 0.62;
+  stepVehicleSimulation(fuelState, neutralInput, 'lut', susp, 'survival', 1 / 60);
+  assert.ok(fuelState.fuel > 25, 'Procedural fuel POI should replenish fuel');
+  assert.equal(fuelState.lastPickupKind, 'fuel');
 });

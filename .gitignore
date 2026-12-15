@@ -6,3 +6,6 @@ coverage/
 *.log
 .env*
 !.env.example
+godot/.godot/
+**/__pycache__/
+*.blend1

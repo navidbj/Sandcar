@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { getRegion, SURFACES } from './regions';
 import {
   getCellObstacle,
+  getPoiElevation,
+  getPoisInRadius,
   getSurfaceType,
   getTerrainColorRGB,
   getTerrainHeight,
@@ -10,6 +13,7 @@ import {
   OBSTACLE_CELL_SIZE,
 } from './terrain';
 import { createLandCruiserRig, type VehicleRig } from './vehicleMesh';
+import { WHEEL_OFFSETS } from './physics';
 import type {
   CameraMode,
   GamePhase,
@@ -68,7 +72,36 @@ function createSandBumpTexture(): THREE.CanvasTexture {
   const tex = new THREE.CanvasTexture(canvas);
   tex.wrapS = THREE.RepeatWrapping;
   tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(36, 36);
+  tex.repeat.set(1, 1);
+  return tex;
+}
+
+function createTireTrackTexture(): THREE.CanvasTexture {
+  const canvas = document.createElement('canvas');
+  canvas.width = 64;
+  canvas.height = 64;
+  const ctx = canvas.getContext('2d')!;
+  ctx.clearRect(0, 0, 64, 64);
+
+  // Soft dual-chevron off-road tire tread imprint
+  const grad = ctx.createLinearGradient(0, 0, 0, 64);
+  grad.addColorStop(0, 'rgba(255,255,255,0)');
+  grad.addColorStop(0.2, 'rgba(255,255,255,0.75)');
+  grad.addColorStop(0.8, 'rgba(255,255,255,0.75)');
+  grad.addColorStop(1, 'rgba(255,255,255,0)');
+
+  ctx.fillStyle = grad;
+  ctx.fillRect(10, 4, 16, 56);
+  ctx.fillRect(38, 4, 16, 56);
+
+  // Subtle tread lugs
+  ctx.fillStyle = 'rgba(255,255,255,0.45)';
+  for (let y = 8; y < 54; y += 10) {
+    ctx.fillRect(12, y, 40, 4);
+  }
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.colorSpace = THREE.SRGBColorSpace;
   return tex;
 }
 
@@ -132,16 +165,46 @@ export class KavirDesertScene {
   };
   private fog: THREE.Fog;
 
-  // Streaming terrain mesh
-  private terrainMesh: THREE.Mesh;
-  private terrainGeo: THREE.PlaneGeometry;
+  // Multi-LOD endless streaming terrain meshes
+  // LOD0: 96m x 96m @ 1.2m spacing (1:1 wheel physics match)
+  // LOD1: 360m x 360m @ 4.0m spacing
+  // LOD2: 1152m x 1152m @ 16.0m spacing (vast horizon)
+  private innerTerrainMesh: THREE.Mesh;
+  private innerTerrainGeo: THREE.PlaneGeometry;
+  private midTerrainMesh: THREE.Mesh;
+  private midTerrainGeo: THREE.PlaneGeometry;
+  private farTerrainMesh: THREE.Mesh;
+  private farTerrainGeo: THREE.PlaneGeometry;
   private terrainMat: THREE.MeshStandardMaterial;
+  private midTerrainMat: THREE.MeshStandardMaterial;
+  private farTerrainMat: THREE.MeshStandardMaterial;
   private terrainBumpTex: THREE.CanvasTexture;
-  private lastTerrainCellX = Number.NaN;
-  private lastTerrainCellZ = Number.NaN;
-  private readonly terrainSize = 230;
-  private readonly terrainSegs = 64;
-  private readonly terrainSnap = 6;
+  private lastInnerCellX = Number.NaN;
+  private lastInnerCellZ = Number.NaN;
+  private lastMidCellX = Number.NaN;
+  private lastMidCellZ = Number.NaN;
+  private lastFarCellX = Number.NaN;
+  private lastFarCellZ = Number.NaN;
+  private readonly innerSize = 96;
+  private readonly innerSegs = 80;
+  private readonly innerSnap = 2.4;
+  private readonly midSize = 360;
+  private readonly midSegs = 90;
+  private readonly midSnap = 8.0;
+  private readonly farSize = 1152;
+  private readonly farSegs = 72;
+  private readonly farSnap = 32.0;
+
+  // Tire tracks ring buffer
+  private readonly maxTracks = 360;
+  private trackInstanced: THREE.InstancedMesh;
+  private trackTex: THREE.CanvasTexture;
+  private trackCursor = 0;
+  private lastTrackX = [Number.NaN, Number.NaN, Number.NaN, Number.NaN];
+  private lastTrackZ = [Number.NaN, Number.NaN, Number.NaN, Number.NaN];
+  private trackBasisMat = new THREE.Matrix4();
+  private trackFwd = new THREE.Vector3();
+  private trackRight = new THREE.Vector3();
 
   // Instanced desert obstacles (rocks + nebka bushes)
   private rockInstanced: THREE.InstancedMesh;
@@ -149,9 +212,16 @@ export class KavirDesertScene {
   private lastObstacleCellX = Number.NaN;
   private lastObstacleCellZ = Number.NaN;
 
-  // POI 3D landmark group
+  // POI 3D landmark group & async GLB prop cache
   private poiRoot: THREE.Group;
-  private poiVisuals: PoiVisual[] = [];
+  private poiVisualMap = new Map<string, PoiVisual>();
+  private lastPoiCellX = Number.NaN;
+  private lastPoiCellZ = Number.NaN;
+  private readonly poiStreamCellSize = 90;
+  private readonly poiStreamRadius = 620;
+  private gltfLoader = new GLTFLoader();
+  private propModelCache = new Map<string, Promise<THREE.Group | null>>();
+  private isDisposed = false;
 
   // Pooled zero-GC dust particle system
   private readonly maxParticles = 160;
@@ -210,7 +280,7 @@ export class KavirDesertScene {
     this.fog = new THREE.Fog(0xe6c39c, 42, 168);
     this.scene.fog = this.fog;
 
-    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.25, 420);
+    this.camera = new THREE.PerspectiveCamera(60, width / height, 0.25, 950);
 
     // Warm/cool balanced outdoor lighting rig (calibrated for rich desert relief without blow-out)
     this.hemiLight = new THREE.HemisphereLight(0x88bae3, 0x7c4e2a, 0.68);
@@ -241,7 +311,7 @@ export class KavirDesertScene {
       uSunDir: { value: new THREE.Vector3(0.65, 0.34, -0.55).normalize() },
       uSunColor: { value: new THREE.Color(0xfff0c8) },
     };
-    const skyGeo = new THREE.SphereGeometry(320, 24, 16);
+    const skyGeo = new THREE.SphereGeometry(750, 24, 16);
     const skyMat = new THREE.ShaderMaterial({
       side: THREE.BackSide,
       depthWrite: false,
@@ -277,21 +347,22 @@ export class KavirDesertScene {
     this.skyMesh = new THREE.Mesh(skyGeo, skyMat);
     this.scene.add(this.skyMesh);
 
-    // Streaming terrain mesh with linear vertex colors & procedural sand grain bump map
+    // Multi-LOD streaming terrain meshes with linear vertex colors & world-locked sand grain bump map
     this.terrainBumpTex = createSandBumpTexture();
     this.terrainBumpTex.anisotropy = Math.min(8, this.renderer.capabilities.getMaxAnisotropy());
-    this.terrainGeo = new THREE.PlaneGeometry(
-      this.terrainSize,
-      this.terrainSize,
-      this.terrainSegs,
-      this.terrainSegs,
-    );
-    this.terrainGeo.rotateX(-Math.PI / 2);
-    const vertCount = this.terrainGeo.attributes.position.count;
-    this.terrainGeo.setAttribute(
-      'color',
-      new THREE.BufferAttribute(new Float32Array(vertCount * 3), 3),
-    );
+
+    const makeTerrainGeo = (size: number, segs: number): THREE.PlaneGeometry => {
+      const geo = new THREE.PlaneGeometry(size, size, segs, segs);
+      geo.rotateX(-Math.PI / 2);
+      const count = geo.attributes.position.count;
+      geo.setAttribute('color', new THREE.BufferAttribute(new Float32Array(count * 3), 3));
+      return geo;
+    };
+
+    this.innerTerrainGeo = makeTerrainGeo(this.innerSize, this.innerSegs);
+    this.midTerrainGeo = makeTerrainGeo(this.midSize, this.midSegs);
+    this.farTerrainGeo = makeTerrainGeo(this.farSize, this.farSegs);
+
     this.terrainMat = new THREE.MeshStandardMaterial({
       vertexColors: true,
       roughness: 0.94,
@@ -300,9 +371,47 @@ export class KavirDesertScene {
       bumpMap: this.terrainBumpTex,
       bumpScale: 0.34,
     });
-    this.terrainMesh = new THREE.Mesh(this.terrainGeo, this.terrainMat);
-    this.terrainMesh.receiveShadow = true;
-    this.scene.add(this.terrainMesh);
+    this.midTerrainMat = this.terrainMat.clone();
+    this.midTerrainMat.polygonOffset = true;
+    this.midTerrainMat.polygonOffsetFactor = 2;
+    this.midTerrainMat.polygonOffsetUnits = 2;
+
+    this.farTerrainMat = this.terrainMat.clone();
+    this.farTerrainMat.bumpMap = null;
+    this.farTerrainMat.polygonOffset = true;
+    this.farTerrainMat.polygonOffsetFactor = 4;
+    this.farTerrainMat.polygonOffsetUnits = 4;
+
+    this.innerTerrainMesh = new THREE.Mesh(this.innerTerrainGeo, this.terrainMat);
+    this.innerTerrainMesh.receiveShadow = true;
+    this.scene.add(this.innerTerrainMesh);
+
+    this.midTerrainMesh = new THREE.Mesh(this.midTerrainGeo, this.midTerrainMat);
+    this.midTerrainMesh.receiveShadow = true;
+    this.scene.add(this.midTerrainMesh);
+
+    this.farTerrainMesh = new THREE.Mesh(this.farTerrainGeo, this.farTerrainMat);
+    this.farTerrainMesh.receiveShadow = false;
+    this.scene.add(this.farTerrainMesh);
+
+    // Subtle tire track decals behind wheels
+    this.trackTex = createTireTrackTexture();
+    const trackGeo = new THREE.PlaneGeometry(0.44, 0.96);
+    trackGeo.rotateX(-Math.PI / 2);
+    const trackMat = new THREE.MeshBasicMaterial({
+      map: this.trackTex,
+      color: 0x3f2917,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -2,
+    });
+    this.trackInstanced = new THREE.InstancedMesh(trackGeo, trackMat, this.maxTracks);
+    this.trackInstanced.frustumCulled = false;
+    this.trackInstanced.renderOrder = 1;
+    this.scene.add(this.trackInstanced);
 
     // Instanced desert rocks & nebka bushes
     const rockGeo = new THREE.DodecahedronGeometry(1.15, 0);
@@ -332,6 +441,10 @@ export class KavirDesertScene {
     this.bushInstanced = new THREE.InstancedMesh(bushGeo, bushMat, 140);
     this.bushInstanced.frustumCulled = false;
     this.scene.add(this.bushInstanced);
+
+    // Asynchronously upgrade instanced rocks & bushes with Blender GLB meshes
+    this.upgradeInstancedProp('/assets/models/rock_boulder.glb', this.rockInstanced);
+    this.upgradeInstancedProp('/assets/models/nebka_bush.glb', this.bushInstanced);
 
     // Vehicle rig
     this.vehicleRig = createLandCruiserRig(initialPaint, !this.isSoftwareGl);
@@ -388,13 +501,34 @@ export class KavirDesertScene {
 
   setRegion(regionId: RegionId): void {
     this.regionId = regionId;
-    this.lastTerrainCellX = Number.NaN;
-    this.lastTerrainCellZ = Number.NaN;
+    this.lastInnerCellX = Number.NaN;
+    this.lastInnerCellZ = Number.NaN;
+    this.lastMidCellX = Number.NaN;
+    this.lastMidCellZ = Number.NaN;
+    this.lastFarCellX = Number.NaN;
+    this.lastFarCellZ = Number.NaN;
     this.lastObstacleCellX = Number.NaN;
     this.lastObstacleCellZ = Number.NaN;
-    this.rebuildPois();
+    this.lastPoiCellX = Number.NaN;
+    this.lastPoiCellZ = Number.NaN;
+    this.resetTireTracks();
+    this.clearPois();
     this.updateTerrainAround(0, 0);
     this.updateObstaclesAround(0, 0);
+    this.updatePoisAround(0, 0);
+  }
+
+  private resetTireTracks(): void {
+    this.trackCursor = 0;
+    this.lastTrackX.fill(Number.NaN);
+    this.lastTrackZ.fill(Number.NaN);
+    _dummy.position.set(0, -999, 0);
+    _dummy.scale.setScalar(0.001);
+    _dummy.updateMatrix();
+    for (let i = 0; i < this.maxTracks; i++) {
+      this.trackInstanced.setMatrixAt(i, _dummy.matrix);
+    }
+    this.trackInstanced.instanceMatrix.needsUpdate = true;
   }
 
   setPaintFinish(finish: PaintFinishId): void {
@@ -409,33 +543,129 @@ export class KavirDesertScene {
     this.renderer.setSize(width, height);
   }
 
-  private rebuildPois(): void {
-    while (this.poiRoot.children.length > 0) {
-      const child = this.poiRoot.children[0];
-      this.poiRoot.remove(child);
-      child.traverse((obj) => {
-        if ((obj as THREE.Mesh).isMesh) {
-          const m = obj as THREE.Mesh;
-          m.geometry.dispose();
-          if (Array.isArray(m.material)) m.material.forEach((mm) => mm.dispose());
-          else m.material.dispose();
+  private loadPropModel(url: string): Promise<THREE.Group | null> {
+    const cached = this.propModelCache.get(url);
+    if (cached) return cached;
+    const promise = new Promise<THREE.Group | null>((resolve) => {
+      this.gltfLoader.load(
+        url,
+        (gltf) => {
+          if (this.isDisposed) {
+            resolve(null);
+            return;
+          }
+          gltf.scene.traverse((obj) => {
+            if ((obj as THREE.Mesh).isMesh) {
+              const m = obj as THREE.Mesh;
+              m.castShadow = !this.isSoftwareGl;
+              m.receiveShadow = true;
+            }
+          });
+          resolve(gltf.scene);
+        },
+        undefined,
+        () => resolve(null),
+      );
+    });
+    this.propModelCache.set(url, promise);
+    return promise;
+  }
+
+  private upgradeInstancedProp(url: string, target: THREE.InstancedMesh): void {
+    void this.loadPropModel(url).then((group) => {
+      if (!group || this.isDisposed) return;
+      let firstMesh: THREE.Mesh | null = null;
+      group.traverse((obj) => {
+        if (!firstMesh && (obj as THREE.Mesh).isMesh) {
+          firstMesh = obj as THREE.Mesh;
         }
       });
-    }
-    this.poiVisuals = [];
+      if (!firstMesh) return;
+      const mesh = firstMesh as THREE.Mesh;
+      const oldGeo = target.geometry;
+      target.geometry = mesh.geometry;
+      oldGeo.dispose();
+    });
+  }
 
-    const region = getRegion(this.regionId);
-    for (const poi of region.pois) {
-      if (poi.type === 'hazard') continue;
-      const g = new THREE.Group();
-      const gy = getTerrainHeight(poi.x, poi.z, this.regionId);
-      g.position.set(poi.x, gy, poi.z);
+  private attachPoiGlb(
+    url: string,
+    pv: PoiVisual,
+    fallbackGroup: THREE.Group,
+    onAttached?: (cloned: THREE.Group) => void,
+  ): void {
+    void this.loadPropModel(url).then((template) => {
+      if (!template || this.isDisposed || !pv.group.parent) return;
+      const cloned = template.clone(true);
+      onAttached?.(cloned);
+      pv.group.add(cloned);
+      fallbackGroup.visible = false;
+    });
+  }
+
+  private disposePoiVisual(pv: PoiVisual): void {
+    this.poiRoot.remove(pv.group);
+    pv.group.traverse((obj) => {
+      if ((obj as THREE.Mesh).isMesh) {
+        const m = obj as THREE.Mesh;
+        m.geometry?.dispose();
+        if (Array.isArray(m.material)) m.material.forEach((mm) => mm.dispose());
+        else m.material?.dispose();
+      }
+    });
+  }
+
+  private clearPois(): void {
+    for (const pv of this.poiVisualMap.values()) {
+      this.disposePoiVisual(pv);
+    }
+    this.poiVisualMap.clear();
+  }
+
+  private updatePoisAround(vx: number, vz: number): void {
+    const cx = Math.round(vx / this.poiStreamCellSize) * this.poiStreamCellSize;
+    const cz = Math.round(vz / this.poiStreamCellSize) * this.poiStreamCellSize;
+    if (cx === this.lastPoiCellX && cz === this.lastPoiCellZ) return;
+    this.lastPoiCellX = cx;
+    this.lastPoiCellZ = cz;
+
+    const nearby = getPoisInRadius(cx, cz, this.poiStreamRadius, this.regionId);
+    const activeIds = new Set<string>();
+    for (const poi of nearby) {
+      if (poi.type !== 'hazard') {
+        activeIds.add(poi.id);
+      }
+    }
+
+    for (const [id, pv] of this.poiVisualMap.entries()) {
+      if (!activeIds.has(id)) {
+        this.disposePoiVisual(pv);
+        this.poiVisualMap.delete(id);
+      }
+    }
+
+    for (const poi of nearby) {
+      if (poi.type === 'hazard' || this.poiVisualMap.has(poi.id)) continue;
+      this.createPoiVisual(poi);
+    }
+  }
+
+  private createPoiVisual(poi: PoiDef): void {
+    const g = new THREE.Group();
+    const gy = getPoiElevation(poi, this.regionId);
+    g.position.set(poi.x, gy, poi.z);
+
+      const fallbackGroup = new THREE.Group();
+      g.add(fallbackGroup);
 
       let animatedPart: THREE.Object3D | undefined;
       let beacon: THREE.Mesh | undefined;
+      let glbUrl: string | null = null;
+      let onGlbAttached: ((cloned: THREE.Group) => void) | undefined;
 
       if (poi.type === 'camp' || poi.type === 'destination') {
         const isDest = poi.type === 'destination';
+        glbUrl = isDest ? '/assets/models/victory_arch.glb' : '/assets/models/camp_tent.glb';
         const tentColor = isDest ? 0xb84a1e : 0xdcc2a3;
         const tentMat = new THREE.MeshStandardMaterial({ color: tentColor, roughness: 0.88 });
         const poleMat = new THREE.MeshStandardMaterial({ color: 0x3b332d, roughness: 0.55, metalness: 0.55 });
@@ -456,7 +686,7 @@ export class KavirDesertScene {
           pR.position.set(5.2, 4.75, -6);
           const banner = new THREE.Mesh(new THREE.BoxGeometry(11.0, 1.4, 0.35), accentMat);
           banner.position.set(0, 8.8, -6);
-          g.add(pL, pR, banner);
+          fallbackGroup.add(pL, pR, banner);
 
           const beamMat = new THREE.MeshBasicMaterial({
             color: 0xff8c5a,
@@ -479,7 +709,7 @@ export class KavirDesertScene {
           const signBoard = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.45, 0.12), tealMat);
           signBoard.position.set(-4.1, 2.15, -8.5);
           signBoard.rotation.y = 0.25;
-          g.add(flagPole, flag, signPost, signBoard);
+          fallbackGroup.add(flagPole, flag, signPost, signBoard);
         }
 
         // Desert expedition canvas tent + supply crates + spare teal jerrycan
@@ -491,8 +721,9 @@ export class KavirDesertScene {
         crate.position.set(-6.8, 0.45, -1.0);
         const spareCan = new THREE.Mesh(new THREE.BoxGeometry(0.55, 0.9, 0.32), tealMat);
         spareCan.position.set(-6.5, 1.35, -1.0);
-        g.add(tent, crate, spareCan);
+        fallbackGroup.add(tent, crate, spareCan);
       } else if (poi.type === 'fuel') {
+        glbUrl = '/assets/models/fuel_cache.glb';
         // Oasis-Teal Jerrycan Cluster + rotating diamond marker (directly matches attached copy!)
         const tealMat = new THREE.MeshStandardMaterial({
           color: 0x16a39c,
@@ -516,12 +747,12 @@ export class KavirDesertScene {
           cap.position.set(cx + 0.14, cy + 0.6, cz);
           cluster.add(can, cap);
         }
-        g.add(cluster);
+        fallbackGroup.add(cluster);
 
         // Tall oasis-teal beacon spire so player can visually spot fuel caches across dunes
         const marker = new THREE.Mesh(new THREE.OctahedronGeometry(0.95, 0), tealMat);
         marker.position.y = 4.2;
-        g.add(marker);
+        fallbackGroup.add(marker);
         animatedPart = marker;
 
         const beamMat = new THREE.MeshBasicMaterial({
@@ -549,20 +780,50 @@ export class KavirDesertScene {
 
         const trunkMat = new THREE.MeshStandardMaterial({ color: 0x6b4c32, roughness: 0.92 });
         const leafMat = new THREE.MeshStandardMaterial({ color: 0x3b6939, roughness: 0.78 });
-        for (const [px, pz, h] of [[-6.5, -3.5, 6.2], [6.2, -4.8, 5.4], [-4.8, 5.6, 5.0]] as const) {
+        const palmOffsets = [[-6.5, -3.5, 6.2], [6.2, -4.8, 5.4], [-4.8, 5.6, 5.0]] as const;
+        for (const [px, pz, h] of palmOffsets) {
+          const py = getTerrainHeight(poi.x + px, poi.z + pz, this.regionId) - gy;
           const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.2, 0.34, h, 7), trunkMat);
-          trunk.position.set(px, h * 0.5, pz);
-          g.add(trunk);
+          trunk.position.set(px, py + h * 0.5, pz);
+          fallbackGroup.add(trunk);
           for (let f = 0; f < 5; f++) {
             const frond = new THREE.Mesh(new THREE.ConeGeometry(0.9, 2.8, 5), leafMat);
             const ang = (f / 5) * Math.PI * 2;
-            frond.position.set(px + Math.cos(ang) * 1.1, h + 0.1, pz + Math.sin(ang) * 1.1);
+            frond.position.set(px + Math.cos(ang) * 1.1, py + h + 0.1, pz + Math.sin(ang) * 1.1);
             frond.rotation.z = -Math.cos(ang) * 1.05;
             frond.rotation.x = Math.sin(ang) * 1.05;
-            g.add(frond);
+            fallbackGroup.add(frond);
           }
         }
+
+        void this.loadPropModel('/assets/models/oasis_palm.glb').then((palmTemplate) => {
+          if (!palmTemplate || this.isDisposed || !g.parent) return;
+          for (let idx = 0; idx < palmOffsets.length; idx++) {
+            const [px, pz] = palmOffsets[idx];
+            const py = getTerrainHeight(poi.x + px, poi.z + pz, this.regionId) - gy;
+            const palm = palmTemplate.clone(true);
+            palm.position.set(px, py - 0.08, pz);
+            palm.rotation.y = idx * 2.1;
+            g.add(palm);
+          }
+          fallbackGroup.visible = false;
+        });
       } else if (poi.type === 'viewpoint' || poi.type === 'landmark') {
+        if (poi.isProcedural && poi.type === 'landmark') {
+          let h = 0;
+          for (let c = 0; c < poi.id.length; c++) {
+            h = (h * 31 + poi.id.charCodeAt(c)) | 0;
+          }
+          const pick = Math.abs(h) % 3;
+          glbUrl =
+            pick === 0
+              ? '/assets/models/caravanserai_ruin.glb'
+              : pick === 1
+                ? '/assets/models/abandoned_wreck.glb'
+                : '/assets/models/cairn_landmark.glb';
+        } else {
+          glbUrl = '/assets/models/cairn_landmark.glb';
+        }
         // Tall Desert Stone Cairn & Survey Mast (Ochre / Terracotta)
         const stoneMat = new THREE.MeshStandardMaterial({ color: 0x8f5d3c, roughness: 0.9, flatShading: true });
         const mastMat = new THREE.MeshStandardMaterial({
@@ -578,39 +839,65 @@ export class KavirDesertScene {
         mast.position.y = 6.2;
         const topPrism = new THREE.Mesh(new THREE.OctahedronGeometry(1.0, 0), mastMat);
         topPrism.position.y = 11.4;
-        g.add(base, mast, topPrism);
+        fallbackGroup.add(base, mast, topPrism);
         animatedPart = topPrism;
       }
 
-      this.poiRoot.add(g);
-      this.poiVisuals.push({
+      const pv: PoiVisual = {
         poi,
         group: g,
         animatedPart,
         animatedBaseY: animatedPart ? animatedPart.position.y : undefined,
         beacon,
-      });
-    }
+      };
+
+      if (glbUrl === '/assets/models/fuel_cache.glb' || glbUrl === '/assets/models/cairn_landmark.glb') {
+        onGlbAttached = (cloned) => {
+          const marker = cloned.getObjectByName('Animated_Marker');
+          if (marker) {
+            pv.animatedPart = marker;
+            pv.animatedBaseY = marker.position.y;
+          }
+        };
+      }
+
+      if (glbUrl) {
+        this.attachPoiGlb(glbUrl, pv, fallbackGroup, onGlbAttached);
+      }
+
+      this.poiRoot.add(g);
+      this.poiVisualMap.set(poi.id, pv);
   }
 
-  private updateTerrainAround(vx: number, vz: number): void {
-    const cx = Math.round(vx / this.terrainSnap) * this.terrainSnap;
-    const cz = Math.round(vz / this.terrainSnap) * this.terrainSnap;
-    if (cx === this.lastTerrainCellX && cz === this.lastTerrainCellZ) return;
-    this.lastTerrainCellX = cx;
-    this.lastTerrainCellZ = cz;
-
-    this.terrainMesh.position.set(cx, 0, cz);
-    const pos = this.terrainGeo.attributes.position as THREE.BufferAttribute;
-    const col = this.terrainGeo.attributes.color as THREE.BufferAttribute;
+  private populateTerrainMesh(
+    mesh: THREE.Mesh,
+    geo: THREE.PlaneGeometry,
+    cx: number,
+    cz: number,
+    halfExtent: number,
+    skirtDrop: number,
+    sampleStep: number,
+    depressCenterX?: number,
+    depressCenterZ?: number,
+    depressHalfExtent?: number,
+    depressDrop = 0,
+  ): void {
+    mesh.position.set(cx, 0, cz);
+    const pos = geo.attributes.position as THREE.BufferAttribute;
+    const col = geo.attributes.color as THREE.BufferAttribute;
+    const uv = geo.attributes.uv as THREE.BufferAttribute;
 
     for (let i = 0; i < pos.count; i++) {
       const lx = pos.getX(i);
       const lz = pos.getZ(i);
       const wx = cx + lx;
       const wz = cz + lz;
-      const info = getTerrainSlopeAndNormal(wx, wz, this.regionId, 2.0);
+      const info = getTerrainSlopeAndNormal(wx, wz, this.regionId, sampleStep);
       pos.setY(i, info.height);
+
+      // Lock sand ripple bump map to world coordinates so LOD snaps never swim textures
+      uv.setXY(i, wx / 6.4, wz / 6.4);
+
       const surf = getSurfaceType(wx, wz, info.height, info.slope, this.regionId);
       const [r, g, b] = getTerrainColorRGB(wx, wz, info.height, info.slope, surf, this.regionId);
       // CRITICAL: Convert sRGB palette colors to linear space for Three.js PBR vertexColors!
@@ -618,9 +905,153 @@ export class KavirDesertScene {
       col.setXYZ(i, _color.r, _color.g, _color.b);
     }
 
+    geo.computeVertexNormals();
+
+    // Apply downward perimeter skirt and inner-hole depression AFTER computing normals
+    // so edge shading stays smooth while seams and z-fighting are completely eliminated.
+    const edgeThreshold = halfExtent - 0.05;
+    for (let i = 0; i < pos.count; i++) {
+      const lx = pos.getX(i);
+      const lz = pos.getZ(i);
+      let yOffset = 0;
+
+      if (Math.abs(lx) >= edgeThreshold || Math.abs(lz) >= edgeThreshold) {
+        yOffset -= skirtDrop;
+      } else if (
+        depressCenterX !== undefined &&
+        depressCenterZ !== undefined &&
+        depressHalfExtent !== undefined
+      ) {
+        const dx = Math.abs(cx + lx - depressCenterX);
+        const dz = Math.abs(cz + lz - depressCenterZ);
+        if (dx < depressHalfExtent && dz < depressHalfExtent) {
+          yOffset -= depressDrop;
+        }
+      }
+
+      if (yOffset !== 0) {
+        pos.setY(i, pos.getY(i) + yOffset);
+      }
+    }
+
     pos.needsUpdate = true;
     col.needsUpdate = true;
-    this.terrainGeo.computeVertexNormals();
+    uv.needsUpdate = true;
+  }
+
+  private updateTerrainAround(vx: number, vz: number): void {
+    const icx = Math.round(vx / this.innerSnap) * this.innerSnap;
+    const icz = Math.round(vz / this.innerSnap) * this.innerSnap;
+    const mcx = Math.round(vx / this.midSnap) * this.midSnap;
+    const mcz = Math.round(vz / this.midSnap) * this.midSnap;
+    const fcx = Math.round(vx / this.farSnap) * this.farSnap;
+    const fcz = Math.round(vz / this.farSnap) * this.farSnap;
+
+    const innerMoved = icx !== this.lastInnerCellX || icz !== this.lastInnerCellZ;
+    const midMoved = mcx !== this.lastMidCellX || mcz !== this.lastMidCellZ;
+    const farMoved = fcx !== this.lastFarCellX || fcz !== this.lastFarCellZ;
+
+    if (innerMoved) {
+      this.lastInnerCellX = icx;
+      this.lastInnerCellZ = icz;
+      this.populateTerrainMesh(
+        this.innerTerrainMesh,
+        this.innerTerrainGeo,
+        icx,
+        icz,
+        this.innerSize * 0.5,
+        0.5,
+        1.2,
+      );
+    }
+
+    if (midMoved) {
+      this.lastMidCellX = mcx;
+      this.lastMidCellZ = mcz;
+      this.populateTerrainMesh(
+        this.midTerrainMesh,
+        this.midTerrainGeo,
+        mcx,
+        mcz,
+        this.midSize * 0.5,
+        1.6,
+        2.5,
+        icx,
+        icz,
+        this.innerSize * 0.5 - 3.5,
+        0.55,
+      );
+    }
+
+    if (farMoved) {
+      this.lastFarCellX = fcx;
+      this.lastFarCellZ = fcz;
+      this.populateTerrainMesh(
+        this.farTerrainMesh,
+        this.farTerrainGeo,
+        fcx,
+        fcz,
+        this.farSize * 0.5,
+        0,
+        8.0,
+        mcx,
+        mcz,
+        this.midSize * 0.5 - 12.0,
+        1.8,
+      );
+    }
+  }
+
+  private updateTireTracks(state: VehicleSimState): void {
+    const sinH = Math.sin(state.heading);
+    const cosH = Math.cos(state.heading);
+    let dirty = false;
+
+    for (let i = 0; i < 4; i++) {
+      const w = state.wheels[i];
+      if (!w.grounded) {
+        this.lastTrackX[i] = Number.NaN;
+        this.lastTrackZ[i] = Number.NaN;
+        continue;
+      }
+
+      const off = WHEEL_OFFSETS[i];
+      const wx = state.x + cosH * off.lx + sinH * off.lz;
+      const wz = state.z - sinH * off.lx + cosH * off.lz;
+
+      if (Number.isNaN(this.lastTrackX[i])) {
+        this.lastTrackX[i] = wx;
+        this.lastTrackZ[i] = wz;
+        continue;
+      }
+
+      const dist = Math.hypot(wx - this.lastTrackX[i], wz - this.lastTrackZ[i]);
+      if (dist < 0.78) continue;
+
+      this.lastTrackX[i] = wx;
+      this.lastTrackZ[i] = wz;
+
+      const info = getTerrainSlopeAndNormal(wx, wz, this.regionId, 0.8);
+      _vecB.set(info.nx, info.ny, info.nz);
+      const yaw = state.heading + w.steerAngle;
+      this.trackFwd.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+      const dot = this.trackFwd.dot(_vecB);
+      this.trackFwd.addScaledVector(_vecB, -dot).normalize();
+      this.trackRight.crossVectors(this.trackFwd, _vecB).normalize();
+
+      // Basis columns: +X = right, +Y = normal, +Z = -fwd
+      _vecA.copy(this.trackFwd).negate();
+      this.trackBasisMat.makeBasis(this.trackRight, _vecB, _vecA);
+      this.trackBasisMat.setPosition(wx, info.height + 0.035, wz);
+
+      this.trackInstanced.setMatrixAt(this.trackCursor, this.trackBasisMat);
+      this.trackCursor = (this.trackCursor + 1) % this.maxTracks;
+      dirty = true;
+    }
+
+    if (dirty) {
+      this.trackInstanced.instanceMatrix.needsUpdate = true;
+    }
   }
 
   private updateObstaclesAround(vx: number, vz: number): void {
@@ -971,10 +1402,11 @@ export class KavirDesertScene {
 
     this.updateTerrainAround(state.x, state.z);
     this.updateObstaclesAround(state.x, state.z);
+    this.updatePoisAround(state.x, state.z);
     const nightFactor = this.updateEnvironmentLighting(state);
 
     // Animate POI markers & hide collected fuel cans
-    for (const pv of this.poiVisuals) {
+    for (const pv of this.poiVisualMap.values()) {
       const collected = state.collectedPoiIds.includes(pv.poi.id);
       if (pv.poi.type === 'fuel') {
         pv.group.visible = !collected;
@@ -992,6 +1424,7 @@ export class KavirDesertScene {
 
     this.vehicleRig.syncFromState(state, braking, nightFactor, dt);
     if (phase === 'playing') {
+      this.updateTireTracks(state);
       this.updateParticles(state, dt);
     }
     this.updateCamera(state, phase, cameraMode, dt);
@@ -1021,10 +1454,18 @@ export class KavirDesertScene {
   }
 
   dispose(): void {
+    this.isDisposed = true;
     this.vehicleRig.dispose();
-    this.terrainGeo.dispose();
+    this.innerTerrainGeo.dispose();
+    this.midTerrainGeo.dispose();
+    this.farTerrainGeo.dispose();
     this.terrainMat.dispose();
+    this.midTerrainMat.dispose();
+    this.farTerrainMat.dispose();
     this.terrainBumpTex.dispose();
+    this.trackInstanced.geometry.dispose();
+    (this.trackInstanced.material as THREE.Material).dispose();
+    this.trackTex.dispose();
     this.rockInstanced.geometry.dispose();
     (this.rockInstanced.material as THREE.Material).dispose();
     this.bushInstanced.geometry.dispose();

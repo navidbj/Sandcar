@@ -1,6 +1,8 @@
 import { getRegion, SURFACES } from './regions';
 import {
   getNearbyObstacles,
+  getNearbySolidColliders,
+  getPoisInRadius,
   getSurfaceType,
   getTerrainHeight,
   getTerrainSlopeAndNormal,
@@ -34,7 +36,7 @@ let toastCounter = 1;
 
 function createWheel(): WheelSimState {
   return {
-    compression: 0.35,
+    compression: 0.4737,
     groundY: 0.6,
     surface: 1,
     grounded: true,
@@ -241,6 +243,12 @@ export function stepVehicleSimulation(
 
   // 1. Sample 4 wheels against terrain height & surface
   const restHeight = REST_CLEARANCE * suspension.rideHeight;
+  const sinP = Math.sin(state.pitch);
+  const cosP = Math.cos(state.pitch);
+  const sinR = Math.sin(state.roll);
+  const cosR = Math.cos(state.roll);
+  const cosPR = Math.max(0.5, cosP * cosR);
+
   let avgGroundY = 0;
   let groundedCount = 0;
   let totalComp = 0;
@@ -248,6 +256,7 @@ export function stepVehicleSimulation(
   let rearGroundY = 0;
   let leftGroundY = 0;
   let rightGroundY = 0;
+  let maxWheelPenetration = 0;
 
   for (let i = 0; i < 4; i++) {
     const off = WHEEL_OFFSETS[i];
@@ -256,21 +265,28 @@ export function stepVehicleSimulation(
     const info = getTerrainSlopeAndNormal(wx, wz, regionId, 1.5);
     const surf = getSurfaceType(wx, wz, info.height, info.slope, regionId);
 
-    // Wheel attach height accounting for body pitch & roll
-    const wheelMountY =
-      state.y +
-      off.lx * Math.sin(state.roll) -
-      off.lz * Math.sin(state.pitch);
-    const desiredClearance = restHeight - state.sinkDepth * 0.24;
-    const distAboveGround = wheelMountY - info.height;
-    const rawComp = Math.max(0, Math.min(1, (desiredClearance + 0.35 - distAboveGround) / 0.72));
-    const grounded = distAboveGround <= desiredClearance + 0.32;
+    // Exact world Y of wheel mount (ly = 0) under YXZ Euler (pitch, heading, roll)
+    const wheelMountY = state.y + off.lx * sinR * cosP - off.lz * sinP;
+    const sinkOffset = state.sinkDepth * 0.16;
+    const groundTargetY = info.height - sinkOffset;
+    const distAboveGround = wheelMountY - groundTargetY;
+
+    // Match vehicleMesh.ts travelY = -0.34 + compression * 0.38 so tire bottom sits on groundTargetY
+    const neededTravelY = WHEEL_RADIUS - distAboveGround / cosPR;
+    const rawComp = Math.max(0, Math.min(1, (neededTravelY + 0.34) / 0.38));
+    const grounded = distAboveGround <= 0.80 * cosPR + 0.08;
+
+    // Track if wheel bump stop (travelY = +0.04, bottom = -0.42) is penetrating terrain
+    const minWheelMountY = groundTargetY + 0.42 * cosPR;
+    if (wheelMountY < minWheelMountY) {
+      maxWheelPenetration = Math.max(maxWheelPenetration, minWheelMountY - wheelMountY);
+    }
 
     const w = state.wheels[i];
     w.groundY = info.height;
     w.surface = surf;
     w.grounded = grounded;
-    w.compression += (rawComp - w.compression) * Math.min(1, dt * 16);
+    w.compression += (rawComp - w.compression) * Math.min(1, dt * 24);
 
     avgGroundY += info.height;
     if (grounded) groundedCount++;
@@ -304,8 +320,8 @@ export function stepVehicleSimulation(
     const accelY = disp * springK - state.vy * damperC;
     state.vy += accelY * dt;
     state.y += state.vy * dt;
-    // Prevent clipping into terrain
-    const floorMin = avgGroundY + 0.28;
+    // Prevent clipping into terrain (chassis floor & wheel bump-stop)
+    const floorMin = Math.max(avgGroundY + 0.28, state.y + maxWheelPenetration - 0.02);
     if (state.y < floorMin) {
       if (state.vy < -3.2) {
         state.trauma = Math.min(1, state.trauma + Math.min(0.45, Math.abs(state.vy) * 0.06));
@@ -474,16 +490,6 @@ export function stepVehicleSimulation(
   state.x += dx;
   state.z += dz;
 
-  // Keep within expansive natural world boundary
-  const maxR = region.worldRadius;
-  const distOrigin = Math.hypot(state.x, state.z);
-  if (distOrigin > maxR) {
-    const scale = maxR / distOrigin;
-    state.x *= scale;
-    state.z *= scale;
-    state.forwardSpeed *= 0.4;
-  }
-
   const stepDist = Math.hypot(dx, dz);
   state.distanceTraveled += stepDist;
   state.speedKmh = Math.round(Math.hypot(state.forwardSpeed, state.lateralSpeed) * 3.6);
@@ -495,30 +501,69 @@ export function stepVehicleSimulation(
     state.wheels[i].steerAngle = WHEEL_OFFSETS[i].isFront ? -effectiveSteer * 0.48 : 0;
   }
 
-  // 6. Obstacle collisions (spatial hash rocks & nebka bushes)
+  // 6. Obstacle & solid POI collisions (2D capsule-circle response + soft bush drag)
   const obstacles = getNearbyObstacles(state.x, state.z, regionId, 1);
-  const carRadius = 1.45;
   for (let i = 0; i < obstacles.length; i++) {
     const obs = obstacles[i];
-    const ox = state.x - obs.x;
-    const oz = state.z - obs.z;
-    const dist = Math.hypot(ox, oz);
-    const minDist = carRadius + obs.radius;
-    if (dist < minDist && dist > 0.001) {
-      if (obs.kind === 'bush') {
-        // Soft vegetation drag
-        state.forwardSpeed *= Math.pow(0.55, dt * 4);
-      } else {
-        // Solid desert boulder impact
-        const nx = ox / dist;
-        const nz = oz / dist;
-        const overlap = minDist - dist;
-        state.x += nx * (overlap + 0.08);
-        state.z += nz * (overlap + 0.08);
+    if (obs.kind !== 'bush') continue;
+    const dist = Math.hypot(state.x - obs.x, state.z - obs.z);
+    if (dist < 1.35 + obs.radius) {
+      state.forwardSpeed *= Math.pow(0.55, dt * 4);
+    }
+  }
 
-        const impactSpeed = Math.abs(state.forwardSpeed);
-        if (impactSpeed > 3.0) {
-          const strength = Math.min(1, (impactSpeed - 2.5) / 14);
+  const colliders = getNearbySolidColliders(state.x, state.z, regionId, 45);
+  const carHalfLen = 1.15;
+  const carHalfWidth = 1.05;
+  for (let i = 0; i < colliders.length; i++) {
+    const col = colliders[i];
+    // Project collider center onto car centerline segment [-carHalfLen, +carHalfLen]
+    const relX = col.x - state.x;
+    const relZ = col.z - state.z;
+    const proj = Math.max(-carHalfLen, Math.min(carHalfLen, relX * moveFwdX + relZ * moveFwdZ));
+    const closestX = state.x + moveFwdX * proj;
+    const closestZ = state.z + moveFwdZ * proj;
+
+    const ox = closestX - col.x;
+    const oz = closestZ - col.z;
+    const dist = Math.hypot(ox, oz);
+    const minDist = carHalfWidth + col.radius;
+    if (dist < minDist) {
+      const nx = dist > 1e-4 ? ox / dist : -moveFwdX;
+      const nz = dist > 1e-4 ? oz / dist : -moveFwdZ;
+      const overlap = minDist - dist;
+      state.x += nx * (overlap + 0.03);
+      state.z += nz * (overlap + 0.03);
+
+      let vx = moveFwdX * state.forwardSpeed + moveRightX * state.lateralSpeed;
+      let vz = moveFwdZ * state.forwardSpeed + moveRightZ * state.lateralSpeed;
+      const vn = vx * nx + vz * nz;
+
+      if (vn < 0) {
+        const restitution = 0.22;
+        const impulse = -(1 + restitution) * vn;
+        vx += nx * impulse;
+        vz += nz * impulse;
+
+        // Tangential scrape friction
+        const tx = -nz;
+        const tz = nx;
+        const vt = (vx * tx + vz * tz) * 0.88;
+        const vnAfter = vx * nx + vz * nz;
+        vx = vnAfter * nx + vt * tx;
+        vz = vnAfter * nz + vt * tz;
+
+        state.forwardSpeed = vx * moveFwdX + vz * moveFwdZ;
+        state.lateralSpeed = vx * moveRightX + vz * moveRightZ;
+
+        // Off-center glancing blow induces slight yaw deflection
+        const sideDot = nx * moveRightX + nz * moveRightZ;
+        const yawKick = proj * sideDot * Math.min(1, Math.abs(vn) / 10) * 0.28;
+        state.heading = wrapAngle(state.heading + yawKick);
+
+        const impactSpeed = Math.abs(vn);
+        if (impactSpeed > 2.8) {
+          const strength = Math.min(1, (impactSpeed - 2.3) / 14);
           state.trauma = Math.min(1, state.trauma + 0.3 + strength * 0.55);
           state.hitstopTimer = strength > 0.4 ? 0.045 : 0;
           state.lastImpactStrength = Math.max(state.lastImpactStrength, strength);
@@ -526,11 +571,10 @@ export function stepVehicleSimulation(
           const dmg = Math.round((4 + strength * 16) * dmgMult);
           state.hullHealth = Math.max(0, state.hullHealth - dmg);
           if (dmg >= 10) {
-            emitToast(state, `برخورد با صخره! سلامت بدنه ${Math.round(state.hullHealth)}٪`, 'error');
+            const label = col.kind === 'rock' ? 'صخره' : 'مانع';
+            emitToast(state, `برخورد با ${label}! سلامت بدنه ${Math.round(state.hullHealth)}٪`, 'error');
           }
         }
-        state.forwardSpeed *= -0.32;
-        state.lateralSpeed *= 0.4;
       }
     }
   }
@@ -558,11 +602,12 @@ export function stepVehicleSimulation(
   let revealedPoiRadius: { x: number; z: number; radius: number } | null = null;
   let reachedDest = false;
 
-  for (let i = 0; i < region.pois.length; i++) {
-    const p = region.pois[i];
+  const nearbyPois = getPoisInRadius(state.x, state.z, 260, regionId);
+  for (let i = 0; i < nearbyPois.length; i++) {
+    const p = nearbyPois[i];
     const dist = Math.hypot(state.x - p.x, state.z - p.z);
 
-    if (p.type === 'hazard' && regionId === 'lut' && dist < p.radius) {
+    if (p.type === 'hazard' && (regionId === 'lut' || p.isProcedural) && dist < p.radius) {
       inHeatZone = true;
     }
 
